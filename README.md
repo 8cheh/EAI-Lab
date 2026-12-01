@@ -1,4 +1,4 @@
-# 具身智能实验室 EAI-Lab
+﻿# 具身智能实验室 EAI-Lab
 
 **Embodied AI Laboratory** —— 面向机器人教学与入门科研的 Windows 桌面应用。在一台普通笔记本上完成「机械臂控制 → 运动学与轨迹规划 → RGB-D 视觉 → 视觉引导抓取 → 示教采集 → 行为克隆训练 → 策略推理 → 回放分析」的完整闭环。所有状态、图像与数值都来自本机真实的 MuJoCo 物理仿真与真实 PyTorch 训练：不做动画演示，不伪造数据。
 
@@ -116,7 +116,7 @@ EAI-Lab/
 │  │  ├─ tasks/                  6 个标准 Benchmark、4 阶段 16 课课程
 │  │  ├─ data/                   SQLite 11 张表 + 18 枚勋章
 │  │  └─ userapi/                用户脚本 API（urllib 调本机 REST）
-│  └─ tests/                     pytest 测试（108 个用例，11 个测试文件）
+│  └─ tests/                     pytest 测试（110 个用例，11 个测试文件）
 ├─ GodotClient/
 │  ├─ project.godot              Godot 4.7 项目（Forward+、1600x900）
 │  ├─ main.tscn / main.gd        主界面：3D 子视口 + 11 标签页 + 状态栏
@@ -198,7 +198,7 @@ Invoke-RestMethod http://127.0.0.1:8765/api/health
 
 ## 安装包（GitHub Releases）
 
-**安装包不进仓库**（约 443 MB，超过 GitHub 单文件 100 MB 限制），请在 [Releases](../../releases/latest) 下载 `EAI-Lab-Setup-v1.1.zip`。
+**安装包不进仓库**（约 443 MB，超过 GitHub 单文件 100 MB 限制），请在 [Releases](https://github.com/8cheh/EAI-Lab/releases/latest) 下载 `EAI-Lab-Setup-v1.1.zip`。
 
 - 安装包**自带 Godot 4.7.2 运行时 + Python 3.12 环境 + MuJoCo/PyTorch 等全部依赖**，目标机器无需预装任何环境；解压后约 1.0 GB。
 - 安装：解压 zip 到本地磁盘 → 双击其中的 `setup.exe`（无需管理员权限，默认装到 `%LOCALAPPDATA%\Programs\EAI-Lab`，可改路径）→ 安装完成后双击安装目录下的 `start-lab.bat` 启动（自动后台起后端、等待健康检查、打开 3D 客户端，关闭客户端时自动结束后端）→ 卸载运行安装目录下 `uninstall.bat`。
@@ -233,10 +233,10 @@ Invoke-RestMethod http://127.0.0.1:8765/api/health
 ### pytest
 
 ```text
-108 passed, 1 warning in 62.55s
+110 passed, 1 warning in 49.88s
 ```
 
-108 个用例全部通过（含 API、仿真核心、运动学、规划、视觉、学习、节点流程、存储层；含 16 项鲁棒性回归、3 项灰色视觉抓取回归）。
+110 个用例全部通过（含 API、仿真核心、运动学、规划、视觉、学习、节点流程、存储层；含 16 项鲁棒性回归、3 项灰色视觉抓取回归）。
 
 ### 视觉实测（`test_vision.py` 打印摘要）
 

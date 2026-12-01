@@ -8,8 +8,23 @@ PythonBackend/.venv/
 # ---- Godot 缓存 ----
 GodotClient/.godot/
 
-# ---- 测试缓存 ----
+# ---- 测试缓存与临时产物 ----
 .pytest_cache/
+pytest-of-*/
+PythonBackend/pytest-of-*/
+**/pytest-of-*/
+.pytest-tmp/
+htmlcov/
+.coverage
+coverage.xml
+
+# ---- 测试/运行产生的二进制与数据 ----
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.pt
+*.npz
+*.jsonl.gz
 
 # ---- 运行期数据（保留目录占位，忽略其中所有文件） ----
 Data/**
