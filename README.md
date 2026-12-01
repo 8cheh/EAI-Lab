@@ -201,10 +201,10 @@ Invoke-RestMethod http://127.0.0.1:8765/api/health
 **安装包不进仓库**（约 443 MB，超过 GitHub 单文件 100 MB 限制），请在 [Releases](../../releases/latest) 下载 `EAI-Lab-Setup-v1.1.zip`。
 
 - 安装包**自带 Godot 4.7.2 运行时 + Python 3.12 环境 + MuJoCo/PyTorch 等全部依赖**，目标机器无需预装任何环境；解压后约 1.0 GB。
-- 安装：解压 zip 到本地磁盘 → 双击 `install.bat`（默认装到 `%LOCALAPPDATA%\Programs\EAI-Lab`，可改路径）→ 桌面/开始菜单出现「具身智能实验室」快捷方式；关闭客户端时自动结束后端；卸载运行安装目录下 `uninstall.bat`。
-- 安装器是「脚本安装器 + 压缩负载」，**不是带签名的 MSI/EXE**（无代码签名证书）；首次运行如遇 SmartScreen，点「更多信息 → 仍要运行」。
-- 仓库内 `Installer/` 是安装器源码，`Scripts/build_installer.ps1`、`Scripts/build_setup_exe.ps1`、`Scripts/build_source_zip.ps1` 是构建脚本，可自行重新打包。
-- 移动安装目录后需重新运行一次 `install.bat` 修正 Python 路径。
+- 安装：解压 zip 到本地磁盘 → 双击其中的 `setup.exe`（无需管理员权限，默认装到 `%LOCALAPPDATA%\Programs\EAI-Lab`，可改路径）→ 安装完成后双击安装目录下的 `start-lab.bat` 启动（自动后台起后端、等待健康检查、打开 3D 客户端，关闭客户端时自动结束后端）→ 卸载运行安装目录下 `uninstall.bat`。
+- 安装器提供原生向导界面与真实解压进度，但**未做代码签名**；首次运行如遇 SmartScreen，点「更多信息 → 仍要运行」。
+- 仓库内 `Installer/` 是安装器源码（`Setup.cs` 向导程序 + `install.ps1` 脚本版），`Scripts/build_installer.ps1`、`Scripts/build_setup_exe.ps1`、`Scripts/build_source_zip.ps1` 是构建脚本，可自行重新打包。
+- 移动安装目录后需重新运行一次 `setup.exe` 修正 Python 路径。
 
 ---
 
