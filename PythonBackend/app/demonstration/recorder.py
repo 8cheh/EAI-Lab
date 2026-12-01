@@ -1,0 +1,168 @@
+"""示教录制：把真实仿真过程逐帧写成示教数据（jsonl.gz）。
+
+数据格式见 Docs/API.md 与 app/learning/dataset.py。每一帧都来自 MuJoCo 的
+真实状态，不包含任何回放过的动画或人工编造数值。
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ..config import DEMO_DIR
+from ..simulation.engine import SimulationEngine
+
+
+class DemonstrationRecorder:
+    def __init__(self, engine: SimulationEngine) -> None:
+        self.engine = engine
+        self.lock = threading.RLock()
+        self._recording = False
+        self._paused = False
+        self._frames: list[dict[str, Any]] = []
+        self._task = "free"
+        self._meta: dict[str, Any] = {}
+        self._scene: dict[str, Any] = {}
+        self._started_at = 0.0
+        self._t_start = 0.0
+        self._last_path: Path | None = None
+        self._tick_hook = self._on_tick
+
+    # -------------------------------------------------------------- 控制
+    def start(self, task: str = "free", meta: dict[str, Any] | None = None) -> dict[str, Any]:
+        with self.lock:
+            if self._recording:
+                raise RuntimeError("已经在录制示教，请先结束当前录制")
+            self._recording = True
+            self._paused = False
+            self._frames = []
+            self._task = task
+            self._meta = dict(meta or {})
+            self._scene = self.engine.sim.scene.to_dict()
+            self._started_at = time.time()
+            self._t_start = float(self.engine.sim.data.time)
+            self.engine.add_tick_listener(self._tick_hook)
+        self.engine.log("info", "demo", f"开始录制示教（任务：{task}）")
+        return self.status()
+
+    def pause(self) -> dict[str, Any]:
+        with self.lock:
+            if not self._recording:
+                raise RuntimeError("当前没有正在录制的示教")
+            self._paused = True
+        self.engine.log("info", "demo", "示教录制已暂停")
+        return self.status()
+
+    def resume(self) -> dict[str, Any]:
+        with self.lock:
+            if not self._recording:
+                raise RuntimeError("当前没有正在录制的示教")
+            self._paused = False
+        self.engine.log("info", "demo", "示教录制已继续")
+        return self.status()
+
+    def _on_tick(self, _step: int) -> None:
+        with self.lock:
+            if not self._recording or self._paused:
+                return
+            sim = self.engine.sim
+            snap = sim.snapshot()
+            ctrl_q = [float(v) for v in sim.current_targets()]
+            frame = {
+                "type": "frame",
+                "t": round(float(snap["sim_time"]) - self._t_start, 5),
+                "q": [j["pos"] for j in snap["joints"]],
+                "qd": [j["vel"] for j in snap["joints"]],
+                "tcp": {
+                    "pos": snap["tcp"]["pos"],
+                    "quat": snap["tcp"]["quat"],
+                    "euler": snap["tcp"]["euler"],
+                },
+                "gripper": snap["gripper"]["opening_m"],
+                "action_q": ctrl_q,
+                "action_gripper": float(sim.current_gripper_opening()),
+                "objects": [{"id": o["id"], "pos": o["pos"], "quat": o["quat"]}
+                            for o in snap["objects"]],
+                "bodies": snap.get("bodies", []),
+            }
+            self._frames.append(frame)
+
+    # -------------------------------------------------------------- 结束
+    def stop(self, *, success: bool = False) -> dict[str, Any]:
+        with self.lock:
+            if not self._recording:
+                raise RuntimeError("当前没有正在录制的示教")
+            self._recording = False
+            self._paused = False
+            frames = self._frames
+            self._frames = []
+            task = self._task
+            scene = self._scene
+            meta = self._meta
+            started = self._started_at
+        try:
+            self.engine.remove_tick_listener(self._tick_hook)
+        except Exception:
+            pass
+        if not frames:
+            raise RuntimeError("录制期间没有采集到任何帧（仿真可能处于暂停状态）")
+
+        now = time.time()
+        name = f"demo_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}"
+        path = DEMO_DIR / f"{name}.jsonl.gz"
+        duration = float(frames[-1]["t"]) - float(frames[0]["t"])
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "type": "header",
+                "name": name,
+                "task": task,
+                "created_at": now,
+                "scene": scene,
+                "robot": {"joints": ["J1", "J2", "J3", "J4", "J5", "J6"]},
+                "meta": meta,
+                "n_hint": len(frames),
+            }, ensure_ascii=False) + "\n")
+            for fr in frames:
+                f.write(json.dumps(fr, ensure_ascii=False) + "\n")
+            f.write(json.dumps({"type": "footer", "success": bool(success),
+                                "n": len(frames), "duration_s": duration},
+                               ensure_ascii=False) + "\n")
+        with self.lock:
+            self._last_path = path
+        self.engine.log("info", "demo", f"示教录制完成：{len(frames)} 帧，{duration:.2f} s")
+        return {
+            "name": name,
+            "task": task,
+            "path": str(path),
+            "n_frames": len(frames),
+            "duration_s": duration,
+            "success": bool(success),
+            "started_at": started,
+            "scene": scene,
+            "meta": meta,
+        }
+
+    def cancel(self) -> None:
+        with self.lock:
+            self._recording = False
+            self._paused = False
+            self._frames = []
+        try:
+            self.engine.remove_tick_listener(self._tick_hook)
+        except Exception:
+            pass
+        self.engine.log("warn", "demo", "示教录制已取消")
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "recording": self._recording,
+                "paused": self._paused,
+                "task": self._task,
+                "frames": len(self._frames),
+                "duration_s": (float(self._frames[-1]["t"]) if self._frames else 0.0),
+                "last_path": str(self._last_path) if self._last_path else None,
+            }

@@ -1,0 +1,41 @@
+# ---- Python ----
+__pycache__/
+*.pyc
+
+# ---- 虚拟环境 ----
+PythonBackend/.venv/
+
+# ---- Godot 缓存 ----
+GodotClient/.godot/
+
+# ---- 测试缓存 ----
+.pytest_cache/
+
+# ---- 运行期数据（保留目录占位） ----
+Data/*/
+!Data/*/.gitkeep
+Data/database/
+Data/demonstrations/
+Data/models/
+Data/runs/
+Data/exports/
+Data/logs/
+Data/scripts/
+
+# ---- 构建产物 ----
+build/
+
+# ---- 本机工具运行时（Godot 等大文件） ----
+tools/
+
+# ---- 日志 ----
+*.log
+
+# ---- 编辑器 / IDE ----
+.vscode/
+.idea/
+
+# ---- 临时文件 / 系统文件 ----
+*.tmp
+.DS_Store
+Thumbs.db

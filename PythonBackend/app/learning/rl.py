@@ -1,0 +1,1419 @@
+"""真实可训练的 PPO 强化学习模块（MuJoCo 真实物理 + 纯 PyTorch，CPU）。
+
+本模块提供完整的强化学习闭环，供具身智能实验室使用：
+
+1. :class:`RLEnv` —— 在真实 MuJoCo 物理上运行的任务环境（``reach`` / ``push``），
+   直接自建 ``Simulator(..., realtime=False)`` 并按控制周期写执行器目标，
+   **不使用任何解析式假物理**，也不依赖实时线程（比 :class:`SimulationEngine` 快得多）。
+2. :class:`ActorCritic` / :class:`PPO` —— 纯 PyTorch 的 Actor-Critic 与标准 PPO 更新
+   （GAE、clip、entropy、value loss、梯度裁剪）。
+3. :class:`RLTrainer` —— 后台线程训练器，支持 ``start()`` / ``status()`` / ``stop()`` /
+   ``result()``，每个 update 落盘日志，训练结束用训练后的策略真跑 ``eval_episodes`` 回合评估。
+4. :class:`PolicyRunner` / :func:`load_policy` —— 加载 ``.pt`` 模型做确定性推理
+   （输出 6 维关节目标增量，范围 [-1, 1]）。
+
+环境设计
+--------
+动作：6 维连续动作 ``a``，映射为关节目标增量::
+
+    q_target = prev_target + clip((q + clip(a,-1,1) * 0.08) - prev_target, -slew, +slew)
+
+然后直接写 ``data.ctrl[:6] = q_target``（执行器顺序 aJ1..aJ6），每个控制周期推进
+5 个物理步（``physics_dt=0.002`` → 0.01 s / 步，即 ``control_hz=100``）。
+
+- ``reach``：每回合随机采样工作空间前方目标（x∈[0.25,0.55], y∈[-0.25,0.25],
+  z∈[0.10,0.30]，用真实 MuJoCo 阻尼最小二乘 IK 校验可达、且高于桌面 5 cm 以上）。
+  obs = ``q(6) + qd(6) + tcp_pos(3) + target(3) + gripper(1)`` = 19 维。
+  reward = ``100 * (上一距离 - 当前距离)`` + 成功终止奖励；成功阈值 1.5 cm，
+  每回合最多 200 步，超时算失败。
+- ``push``：把台上的立方体推到目标区。obs = 上述 19 维（target 取目标区中心）
+  再追加 ``物体位置(3) + 目标区中心(3)`` = 25 维；reward 用物体到目标区的
+  平面距离缩短量，成功阈值 3 cm。每回合重采样物体与目标区（重建 MJCF 场景，
+  保证不穿模）。
+
+单位：米 / 弧度 / 秒。所有数值都来自 MuJoCo 的 ``data``，没有手工伪造的状态。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import threading
+import time
+from pathlib import Path
+from typing import Any, Sequence
+
+import mujoco
+import numpy as np
+import torch
+from torch import nn
+
+from ..config import LOG_DIR, MODEL_DIR
+from ..kinematics.kinematics import Kinematics
+from ..simulation.model_builder import FINGER_CLOSED, JOINT_LIMITS_RAD, JOINT_NAMES
+from ..simulation.scene import ObjectSpec, SceneSpec, ZoneSpec
+from ..simulation.simulator import HOME_QPOS, MAX_CTRL_STEP, Simulator
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "RLEnv",
+    "ActorCritic",
+    "PPO",
+    "RLTrainer",
+    "PolicyRunner",
+    "load_policy",
+    "observation_from_snapshot",
+    "OBS_DIM",
+    "ACT_DIM",
+    "RECOMMENDED_CONFIG",
+]
+
+# ---------------------------------------------------------------- 物理/任务常量
+ACTION_SCALE_RAD = 0.08     # 每控制周期关节目标增量上限（rad）
+CONTROL_HZ = 100.0          # 与现有仿真一致的 100 Hz 控制
+PHYSICS_DT = 0.002          # MuJoCo 物理步长（秒）
+DECIMATION = 5              # 每个控制周期 5 个物理步 = 0.01 s
+MAX_EPISODE_STEPS = 200     # 每回合最多 200 个控制步 = 2 s 仿真时间
+REACH_SUCCESS_M = 0.015     # reach 成功阈值 1.5 cm
+PUSH_SUCCESS_M = 0.03       # push 成功阈值 3 cm
+REWARD_SCALE = 100.0        # 距离差奖励倍率（契约值）
+SUCCESS_BONUS = 10.0        # 成功终止奖励
+
+GRIPPER_OPEN_M = FINGER_CLOSED * 2.0  # 两指总开口 0.056 m
+
+OBS_DIM: dict[str, int] = {"reach": 19, "push": 25}
+ACT_DIM = 6
+
+JOINT_LOW = np.array([JOINT_LIMITS_RAD[n][0] for n in JOINT_NAMES], dtype=np.float64)
+JOINT_HIGH = np.array([JOINT_LIMITS_RAD[n][1] for n in JOINT_NAMES], dtype=np.float64)
+
+REACH_TARGET_LOW = np.array([0.25, -0.25, 0.10], dtype=np.float64)
+REACH_TARGET_HIGH = np.array([0.55, 0.25, 0.30], dtype=np.float64)
+
+# push 的物体/目标区采样范围（均位于实验台上方）
+PUSH_OBJECT_LOW = np.array([0.30, -0.18], dtype=np.float64)
+PUSH_OBJECT_HIGH = np.array([0.48, 0.18], dtype=np.float64)
+PUSH_GOAL_LOW = np.array([0.24, -0.24], dtype=np.float64)
+PUSH_GOAL_HIGH = np.array([0.52, 0.24], dtype=np.float64)
+PUSH_MIN_OBJECT_GOAL_DIST = 0.10
+PUSH_GOAL_RADIUS = 0.05
+
+# 环境配置默认值（均可通过 RLEnv(config=...) / RLTrainer(config={"env": ...}) 覆盖）
+DEFAULT_ENV_CONFIG: dict[str, Any] = {
+    "max_episode_steps": MAX_EPISODE_STEPS,
+    "action_scale": ACTION_SCALE_RAD,
+    "slew_limit": float(MAX_CTRL_STEP),
+    "reward_scale": REWARD_SCALE,
+    "success_bonus": SUCCESS_BONUS,
+    "reach_success_m": REACH_SUCCESS_M,
+    "push_success_m": PUSH_SUCCESS_M,
+    "reach_target_low": tuple(REACH_TARGET_LOW.tolist()),
+    "reach_target_high": tuple(REACH_TARGET_HIGH.tolist()),
+    "min_initial_distance": 0.05,
+    "start_joint_noise": 0.0,
+    "push_object_low": tuple(PUSH_OBJECT_LOW.tolist()),
+    "push_object_high": tuple(PUSH_OBJECT_HIGH.tolist()),
+    "push_goal_low": tuple(PUSH_GOAL_LOW.tolist()),
+    "push_goal_high": tuple(PUSH_GOAL_HIGH.tolist()),
+    "push_min_object_goal_dist": PUSH_MIN_OBJECT_GOAL_DIST,
+    "push_goal_radius": PUSH_GOAL_RADIUS,
+}
+
+# PPO / 训练器配置默认值（契约：n_steps=1024、gamma=0.99、gae_lambda=0.95、clip=0.2、
+# epochs=4、minibatch=256、lr=3e-4、entropy_coef=0.01、value_coef=0.5、梯度裁剪 0.5）
+DEFAULT_CONFIG: dict[str, Any] = {
+    "total_updates": 40,
+    "steps_per_update": 1024,
+    "gamma": 0.99,
+    "gae_lambda": 0.95,
+    "clip_coef": 0.2,
+    "epochs": 4,
+    "minibatch_size": 256,
+    "lr": 3e-4,
+    "lr_final_scale": 1.0,  # 学习率线性退火到 lr*lr_final_scale（1.0 表示不退火）
+    "entropy_coef": 0.01,
+    "value_coef": 0.5,
+    "max_grad_norm": 0.5,
+    "hidden": (128, 64),
+    "log_std_init": -0.5,
+    "device": "cpu",
+    "eval_episodes": 10,
+    "model_dir": None,
+    "log_dir": None,
+    "env": None,
+}
+
+POLICY_FORMAT = "eai_ppo_policy"
+POLICY_FORMAT_VERSION = 1
+
+#: 实测能收敛到高成功率的 reach 训练配置（600 updates，约 5–6 分钟 CPU；
+#: *_evidence.json 中的实测结果即来自这份配置）。默认 DEFAULT_CONFIG 仍按
+#: 接口契约（total_updates=40 / lr=3e-4 / 200 步 / 1.5 cm），由调用方按需传入。
+RECOMMENDED_CONFIG: dict[str, Any] = {
+    "total_updates": 600,
+    "steps_per_update": 1024,
+    "lr": 5e-4,
+    "lr_final_scale": 0.1,
+    "entropy_coef": 0.005,
+    "env": {
+        "max_episode_steps": 400,
+        "reach_success_m": 0.02,
+        "success_bonus": 20.0,
+        "min_initial_distance": 0.03,
+    },
+}
+
+
+# --------------------------------------------------------------------- 工具
+def _to_builtin(value: Any) -> Any:
+    """把 numpy / tuple / Path / torch 标量等转换为可 JSON / torch.save 的安全类型。"""
+    if value is None or isinstance(value, (bool, str)):
+        return value if not isinstance(value, str) else str(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    if isinstance(value, np.generic):
+        return _to_builtin(value.item())
+    if isinstance(value, np.ndarray):
+        return [_to_builtin(v) for v in value.tolist()]
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, torch.Tensor):
+        return _to_builtin(value.detach().cpu().tolist())
+    if isinstance(value, dict):
+        return {str(k): _to_builtin(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_to_builtin(v) for v in value]
+    raise TypeError(f"无法序列化的类型: {type(value).__name__}")
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} 必须是整数，实际为 {type(value).__name__}")
+    if value <= 0:
+        raise ValueError(f"{name} 必须为正整数，实际为 {value}")
+    return int(value)
+
+
+def _finite_float(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} 必须是数值，实际为 {type(value).__name__}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{name} 必须是有限数值，实际为 {value!r}")
+    return number
+
+
+# ===================================================================== 环境
+class RLEnv:
+    """真实 MuJoCo 物理上的任务环境（gym 风格：``reset() -> obs``、``step(a) -> (obs, r, done, info)``）。
+
+    参数
+    ----
+    task: ``"reach"`` 或 ``"push"``。
+    config: 环境参数覆盖（见 :data:`DEFAULT_ENV_CONFIG`）。
+    seed: 随机数种子（目标/物体采样与初始关节噪声都只来自这个 RNG）。
+    """
+
+    def __init__(self, task: str = "reach", config: dict[str, Any] | None = None, seed: int = 0) -> None:
+        if task not in OBS_DIM:
+            raise ValueError(f"未知任务 {task!r}，只支持 {sorted(OBS_DIM)}")
+        if config is not None and not isinstance(config, dict):
+            raise TypeError(f"config 必须是 dict 或 None，实际为 {type(config).__name__}")
+
+        self.task = str(task)
+        self.config = self._validate_config(config)
+        self.seed = int(seed)
+        self.rng = np.random.default_rng(self.seed)
+
+        self.obs_dim = int(OBS_DIM[self.task])
+        self.act_dim = int(ACT_DIM)
+        self.max_episode_steps = int(self.config["max_episode_steps"])
+        self.action_scale = float(self.config["action_scale"])
+        self.slew_limit = float(self.config["slew_limit"])
+        self.reward_scale = float(self.config["reward_scale"])
+        self.success_bonus = float(self.config["success_bonus"])
+
+        self.sim: Simulator
+        self.kin: Kinematics
+        self._qpos_adr: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._dof_adr: np.ndarray = np.zeros(0, dtype=np.int64)
+        self._grip_qpos_adr: tuple[int, int] = (0, 0)
+        self._tcp_site: int = 0
+        self._obj_qpos_adr: int = -1
+        self._object_id: str | None = None
+
+        self.target = np.zeros(3, dtype=np.float64)   # reach: TCP 目标；push: 目标区中心
+        self.goal = np.zeros(3, dtype=np.float64)     # push: 目标区中心（绝对坐标）
+        self.episode_steps = 0
+        self.total_steps = 0
+        self.episodes = 0
+        self._prev_dist = 0.0
+        self.last_info: dict[str, Any] = {}
+
+        self._build_sim()
+
+    # -------------------------------------------------------------- 构造
+    @staticmethod
+    def _validate_config(config: dict[str, Any] | None) -> dict[str, Any]:
+        if config is None:
+            config = {}
+        if not isinstance(config, dict):
+            raise TypeError(f"config 必须是 dict 或 None，实际为 {type(config).__name__}")
+        cfg = dict(DEFAULT_ENV_CONFIG)
+        cfg.update(config)
+        cfg["max_episode_steps"] = _positive_int(cfg["max_episode_steps"], "max_episode_steps")
+        for key in ("action_scale", "slew_limit", "reward_scale", "success_bonus",
+                    "reach_success_m", "push_success_m", "min_initial_distance",
+                    "start_joint_noise", "push_min_object_goal_dist", "push_goal_radius"):
+            cfg[key] = _finite_float(cfg[key], key)
+            if cfg[key] < 0:
+                raise ValueError(f"{key} 不能为负数，实际为 {cfg[key]}")
+        if cfg["action_scale"] <= 0:
+            raise ValueError("action_scale 必须为正数")
+        if cfg["reward_scale"] <= 0:
+            raise ValueError("reward_scale 必须为正数")
+        for lo_key, hi_key in (
+            ("reach_target_low", "reach_target_high"),
+            ("push_object_low", "push_object_high"),
+            ("push_goal_low", "push_goal_high"),
+        ):
+            lo = np.asarray(cfg[lo_key], dtype=np.float64).reshape(-1)
+            hi = np.asarray(cfg[hi_key], dtype=np.float64).reshape(-1)
+            if lo.shape != hi.shape or lo.size not in (2, 3) or np.any(lo > hi):
+                raise ValueError(f"{lo_key}/{hi_key} 非法：{cfg[lo_key]!r} / {cfg[hi_key]!r}")
+            cfg[lo_key] = tuple(float(v) for v in lo)
+            cfg[hi_key] = tuple(float(v) for v in hi)
+        return cfg
+
+    def _make_scene(self) -> SceneSpec:
+        if self.task != "push":
+            return SceneSpec(name="rl_reach")
+        obj_xy, goal_xy = self._sample_push_setup()
+        self.target = np.array([goal_xy[0], goal_xy[1], 0.0], dtype=np.float64)
+        self.goal = self.target.copy()
+        obj = ObjectSpec(
+            name="push_cube", kind="cube", color="red",
+            pos=(float(obj_xy[0]), float(obj_xy[1]), 0.020), size=0.040, mass_kg=0.06,
+        )
+        zone = ZoneSpec(name="push_goal", pos=(float(goal_xy[0]), float(goal_xy[1]), 0.0015),
+                        radius=self.config["push_goal_radius"])
+        return SceneSpec(name="rl_push", objects=[obj], zones=[zone])
+
+    def _sample_push_setup(self) -> tuple[np.ndarray, np.ndarray]:
+        lo_o = np.asarray(self.config["push_object_low"])
+        hi_o = np.asarray(self.config["push_object_high"])
+        lo_g = np.asarray(self.config["push_goal_low"])
+        hi_g = np.asarray(self.config["push_goal_high"])
+        min_dist = float(self.config["push_min_object_goal_dist"])
+        last: tuple[np.ndarray, np.ndarray] | None = None
+        for _ in range(200):
+            obj = self.rng.uniform(lo_o, hi_o)
+            goal = self.rng.uniform(lo_g, hi_g)
+            last = (obj, goal)
+            if float(np.linalg.norm(goal - obj)) >= min_dist:
+                return obj, goal
+        assert last is not None
+        return last
+
+    def _build_sim(self) -> None:
+        scene = self._make_scene()
+        self.sim = Simulator(
+            scene,
+            control_hz=CONTROL_HZ,
+            physics_dt=PHYSICS_DT,
+            realtime=False,
+        )
+        self.kin = Kinematics(self.sim.model)
+        self._refresh_index(scene)
+
+    def _refresh_index(self, scene: SceneSpec | None = None) -> None:
+        """缓存关节/执行器/site 的索引。push 重建场景后必须刷新。"""
+        model = self.sim.model
+        qpos_adr = []
+        dof_adr = []
+        for name in JOINT_NAMES:
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
+            if jid < 0:
+                raise RuntimeError(f"模型缺少关节 {name}")
+            qpos_adr.append(int(model.jnt_qposadr[jid]))
+            dof_adr.append(int(model.jnt_dofadr[jid]))
+        self._qpos_adr = np.asarray(qpos_adr, dtype=np.int64)
+        self._dof_adr = np.asarray(dof_adr, dtype=np.int64)
+        self._grip_qpos_adr = (
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")]),
+            int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")]),
+        )
+        self._tcp_site = int(mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "tcp"))
+        if self._tcp_site < 0:
+            raise RuntimeError("模型缺少 TCP site")
+        scene = scene if scene is not None else self.sim.scene
+        self._obj_qpos_adr = -1
+        self._object_id = None
+        if scene.objects:
+            obj = scene.objects[0]
+            jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, f"free_{obj.object_id}")
+            if jid < 0:
+                raise RuntimeError(f"物体 {obj.name} 缺少 free joint")
+            self._obj_qpos_adr = int(model.jnt_qposadr[jid])
+            self._object_id = obj.object_id
+
+    # -------------------------------------------------------------- 观测
+    def _tcp_position(self) -> np.ndarray:
+        return np.array(self.sim.data.site_xpos[self._tcp_site], dtype=np.float64)
+
+    def _object_position(self) -> np.ndarray:
+        if self._obj_qpos_adr < 0:
+            raise RuntimeError("当前场景没有可追踪的物体")
+        adr = self._obj_qpos_adr
+        return np.array(self.sim.data.qpos[adr:adr + 3], dtype=np.float64)
+
+    def _distance(self) -> float:
+        tcp = self._tcp_position()
+        if self.task == "reach":
+            return float(np.linalg.norm(tcp - self.target))
+        obj = self._object_position()
+        return float(np.linalg.norm(obj[:2] - self.goal[:2]))
+
+    def observation(self) -> np.ndarray:
+        """按契约顺序拼出当前观测（float32）。"""
+        data = self.sim.data
+        q = np.asarray(data.qpos[self._qpos_adr], dtype=np.float64)
+        qd = np.asarray(data.qvel[self._dof_adr], dtype=np.float64)
+        tcp = self._tcp_position()
+        left = float(data.qpos[self._grip_qpos_adr[0]])
+        right = float(data.qpos[self._grip_qpos_adr[1]])
+        opening = (FINGER_CLOSED - 0.5 * (left + right)) * 2.0
+        grip = float(np.clip(opening / GRIPPER_OPEN_M, 0.0, 1.0))
+        parts = [q, qd, tcp, self.target, np.array([grip], dtype=np.float64)]
+        if self.task == "push":
+            parts.append(self._object_position())
+            parts.append(self.goal)
+        obs = np.concatenate([np.asarray(p, dtype=np.float32).reshape(-1) for p in parts])
+        if obs.shape != (self.obs_dim,):
+            raise RuntimeError(f"观测维度 {obs.shape} 与任务 {self.task} 的 {self.obs_dim} 不一致")
+        if not np.isfinite(obs).all():
+            raise RuntimeError("观测出现 NaN/Inf（MuJoCo 状态异常）")
+        return obs.astype(np.float32, copy=False)
+
+    def _sync_ctrl_to_state(self) -> None:
+        """把执行器目标对齐到当前关节位置，避免 reset 后的位置阶跃。"""
+        data = self.sim.data
+        for i in range(ACT_DIM):
+            data.ctrl[i] = float(data.qpos[self._qpos_adr[i]])
+        data.ctrl[ACT_DIM] = float(data.qpos[self._grip_qpos_adr[0]])
+        data.ctrl[ACT_DIM + 1] = float(data.qpos[self._grip_qpos_adr[1]])
+
+    # -------------------------------------------------------------- 回合
+    def _sample_reachable_target(self) -> np.ndarray:
+        """随机采样工作空间前方目标，并用真实 MuJoCo IK 校验可达性。"""
+        tcp_home = self.kin.fk(HOME_QPOS)[0]
+        lo = np.asarray(self.config["reach_target_low"])
+        hi = np.asarray(self.config["reach_target_high"])
+        min_dist = float(self.config["min_initial_distance"])
+        for _ in range(300):
+            p = self.rng.uniform(lo, hi)
+            if p[2] < 0.05:  # 桌面上方至少 5 cm
+                continue
+            if float(np.linalg.norm(p - tcp_home)) < min_dist:
+                continue
+            result = self.kin.ik(p, q_seed=HOME_QPOS, pos_tol=3e-3, max_iters=160)
+            if result.ok:
+                return p
+        logger.warning("目标采样连续失败，退回固定可达点 (0.40, 0.00, 0.18)")
+        return np.array([0.40, 0.00, 0.18], dtype=np.float64)
+
+    def reset(self, seed: int | None = None) -> np.ndarray:
+        """开始新回合：重置物理状态、重采样目标，返回初始观测。"""
+        if seed is not None:
+            self.seed = int(seed)
+            self.rng = np.random.default_rng(self.seed)
+
+        if self.task == "push":
+            # 重采样物体/目标区并重建 MJCF（保证物体精确落在桌面上，不穿模）
+            scene = self._make_scene()
+            self.sim.rebuild_scene(scene)
+            self.kin = Kinematics(self.sim.model)
+            self._refresh_index(scene)
+            self.sim.set_gripper_opening(0.0)  # push 时夹爪闭合，作为刚性推杆
+        else:
+            self.sim.reset(keep_objects=True)
+            self.target = self._sample_reachable_target()
+            self.sim.set_gripper_opening(GRIPPER_OPEN_M)
+
+        noise = float(self.config["start_joint_noise"])
+        if noise > 0.0:
+            data = self.sim.data
+            q = np.clip(HOME_QPOS + self.rng.uniform(-noise, noise, size=ACT_DIM), JOINT_LOW, JOINT_HIGH)
+            for i in range(ACT_DIM):
+                data.qpos[self._qpos_adr[i]] = q[i]
+            mujoco.mj_forward(self.sim.model, data)
+            self._sync_ctrl_to_state()
+
+        self.episode_steps = 0
+        self.episodes += 1
+        self._prev_dist = self._distance()
+        self.last_info = {
+            "episode": int(self.episodes),
+            "target": self.target.copy(),
+            "initial_distance": self._prev_dist,
+        }
+        return self.observation()
+
+    def step(self, action: Any) -> tuple[np.ndarray, float, bool, dict[str, Any]]:
+        """推进一个控制周期（5 个真实 MuJoCo 物理步），返回 (obs, reward, done, info)。"""
+        a = np.asarray(action, dtype=np.float64).reshape(-1)
+        if a.shape != (ACT_DIM,):
+            raise ValueError(f"动作维度必须是 {ACT_DIM}，实际为 {a.shape}")
+        if not np.isfinite(a).all():
+            raise ValueError("动作包含 NaN/Inf")
+        a = np.clip(a, -1.0, 1.0)
+
+        data = self.sim.data
+        q = np.asarray(data.qpos[self._qpos_adr], dtype=np.float64)
+        prev_target = np.asarray(data.ctrl[:ACT_DIM], dtype=np.float64).copy()
+
+        # 关节目标增量 + slew 限幅 + 关节限位
+        desired = q + a * self.action_scale
+        q_target = prev_target + np.clip(desired - prev_target, -self.slew_limit, self.slew_limit)
+        q_target = np.clip(q_target, JOINT_LOW, JOINT_HIGH)
+        data.ctrl[:ACT_DIM] = q_target
+
+        for _ in range(DECIMATION):
+            mujoco.mj_step(self.sim.model, data)
+        self.sim.step_count += 1
+
+        dist = self._distance()
+        reward = self.reward_scale * (self._prev_dist - dist)
+        self._prev_dist = dist
+
+        self.episode_steps += 1
+        self.total_steps += 1
+        threshold = float(self.config["reach_success_m"] if self.task == "reach"
+                          else self.config["push_success_m"])
+        success = bool(dist <= threshold)
+        timeout = bool(self.episode_steps >= self.max_episode_steps)
+        done = success or timeout
+        if success:
+            reward += self.success_bonus
+
+        info = {
+            "distance": float(dist),
+            "success": success,
+            "timeout": bool(timeout and not success),
+            "episode_step": int(self.episode_steps),
+            "episode": int(self.episodes),
+        }
+        self.last_info = info
+        return self.observation(), float(reward), bool(done), info
+
+
+# ===================================================================== 策略网络
+class ActorCritic(nn.Module):
+    """Actor-Critic MLP：obs → 128 → 64 → (动作均值, 状态价值)，log_std 可学习。
+
+    Actor 输出经过 tanh 压缩到 [-1, 1]；采样分布为 tanh 变换后的高斯，
+    log_prob 带 tanh 的雅可比修正，保证 PPO 重要性比计算正确。
+    """
+
+    def __init__(
+        self,
+        obs_dim: int,
+        act_dim: int,
+        hidden: Sequence[int] = (128, 64),
+        log_std_init: float = -0.5,
+    ) -> None:
+        super().__init__()
+        self.obs_dim = _positive_int(obs_dim, "obs_dim")
+        self.act_dim = _positive_int(act_dim, "act_dim")
+        hidden = tuple(_positive_int(int(h), "hidden") for h in hidden)
+        self.hidden = hidden
+        self.log_std_init = float(log_std_init)
+
+        self.actor_body = self._make_body(self.obs_dim, hidden)
+        self.actor_mean = nn.Linear(hidden[-1], self.act_dim)
+        self.critic_body = self._make_body(self.obs_dim, hidden)
+        self.critic = nn.Linear(hidden[-1], 1)
+        self.log_std = nn.Parameter(torch.full((self.act_dim,), self.log_std_init))
+        self._init_weights()
+
+    @staticmethod
+    def _make_body(obs_dim: int, hidden: Sequence[int]) -> nn.Sequential:
+        layers: list[nn.Module] = []
+        prev = obs_dim
+        for width in hidden:
+            layers.append(nn.Linear(prev, width))
+            layers.append(nn.Tanh())
+            prev = width
+        return nn.Sequential(*layers)
+
+    def _init_weights(self) -> None:
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                gain = 0.01 if module is self.actor_mean else math.sqrt(2.0)
+                nn.init.orthogonal_(module.weight, gain=gain)
+                nn.init.zeros_(module.bias)
+        nn.init.orthogonal_(self.critic.weight, gain=1.0)
+
+    # ------------------------------------------------------------ 前向
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        mean_pre = self.actor_mean(self.actor_body(obs))
+        value = self.critic(self.critic_body(obs)).squeeze(-1)
+        return mean_pre, value
+
+    def _std(self, mean_pre: torch.Tensor) -> torch.Tensor:
+        return self.log_std.exp().expand_as(mean_pre)
+
+    @staticmethod
+    def _squashed_log_prob(
+        mean_pre: torch.Tensor, std: torch.Tensor, pre_tanh: torch.Tensor, action: torch.Tensor
+    ) -> torch.Tensor:
+        """tanh 高斯在 [−1, 1] 上的 log_prob（手写以避开 Normal 对象的开销）。"""
+        normal = (-0.5 * ((pre_tanh - mean_pre) / std).pow(2) - torch.log(std)
+                  - 0.9189385332046727)  # -0.5*ln(2π)
+        return normal.sum(-1) - torch.log(1.0 - action.pow(2) + 1e-6).sum(-1)
+
+    def act(
+        self,
+        obs: torch.Tensor,
+        deterministic: bool = False,
+        with_value: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """采样动作（或取确定性 tanh(mean)），返回 (action, log_prob, value)。
+
+        ``with_value=False`` 时只跑 Actor 分支并返回零价值（rollout 采集用；
+        Critic 随后可以对整批 obs 一次性前向，明显更快）。
+        """
+        mean_pre = self.actor_mean(self.actor_body(obs))
+        std = self._std(mean_pre)
+        if deterministic:
+            action = torch.tanh(mean_pre)
+            log_prob = torch.zeros(action.shape[:-1], dtype=action.dtype, device=action.device)
+        else:
+            pre_tanh = mean_pre + std * torch.randn_like(mean_pre)
+            action = torch.tanh(pre_tanh)
+            log_prob = self._squashed_log_prob(mean_pre, std, pre_tanh, action)
+        if with_value:
+            value = self.critic(self.critic_body(obs)).squeeze(-1)
+        else:
+            value = torch.zeros(obs.shape[0], dtype=obs.dtype, device=obs.device)
+        return action, log_prob, value
+
+    def critic_value(self, obs: torch.Tensor) -> torch.Tensor:
+        """只跑 Critic 分支。"""
+        return self.critic(self.critic_body(obs)).squeeze(-1)
+
+    def evaluate_actions(
+        self, obs: torch.Tensor, actions: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """PPO 更新用：给定 obs/action 重算 log_prob、entropy 与 value。"""
+        mean_pre, value = self.forward(obs)
+        std = self._std(mean_pre)
+        a = actions.clamp(-0.999999, 0.999999)
+        pre_tanh = 0.5 * (torch.log1p(a) - torch.log1p(-a))
+        log_prob = self._squashed_log_prob(mean_pre, std, pre_tanh, a)
+        entropy = (0.5 * 1.8378770664093453 + torch.log(std)).sum(-1)  # 0.5*ln(2πe) + ln σ
+        return log_prob, entropy, value
+
+
+# ===================================================================== PPO
+class PPO:
+    """标准 PPO（clipped surrogate + GAE + entropy + value loss + 梯度裁剪）。"""
+
+    def __init__(self, obs_dim: int, act_dim: int, config: dict[str, Any]) -> None:
+        self.obs_dim = int(obs_dim)
+        self.act_dim = int(act_dim)
+        cfg = dict(DEFAULT_CONFIG)
+        cfg.update(config or {})
+        self.gamma = float(cfg["gamma"])
+        self.gae_lambda = float(cfg["gae_lambda"])
+        self.clip_coef = float(cfg["clip_coef"])
+        self.epochs = int(cfg["epochs"])
+        self.minibatch_size = int(cfg["minibatch_size"])
+        self.lr = float(cfg["lr"])
+        self.lr_final_scale = float(cfg.get("lr_final_scale", 1.0))
+        self.entropy_coef = float(cfg["entropy_coef"])
+        self.value_coef = float(cfg["value_coef"])
+        self.max_grad_norm = float(cfg["max_grad_norm"])
+        self.hidden = tuple(int(h) for h in cfg["hidden"])
+        self.log_std_init = float(cfg["log_std_init"])
+        self.device = torch.device(str(cfg["device"]))
+
+        self.model = ActorCritic(
+            self.obs_dim, self.act_dim, hidden=self.hidden, log_std_init=self.log_std_init
+        ).to(self.device)
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=self.lr, eps=1e-5)
+
+    # ------------------------------------------------------------ 采样
+    @torch.no_grad()
+    def act(self, obs: np.ndarray) -> tuple[np.ndarray, float, float]:
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+        action, log_prob, value = self.model.act(obs_t, deterministic=False)
+        return (
+            action.squeeze(0).cpu().numpy().astype(np.float32),
+            float(log_prob.item()),
+            float(value.item()),
+        )
+
+    @torch.no_grad()
+    def act_rollout(self, obs: np.ndarray) -> tuple[np.ndarray, float]:
+        """rollout 采样：只跑 Actor 分支（Critic 随后对整批 obs 一次性前向）。"""
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+        action, log_prob, _value = self.model.act(obs_t, deterministic=False, with_value=False)
+        return action.squeeze(0).cpu().numpy().astype(np.float32), float(log_prob.item())
+
+    @torch.no_grad()
+    def act_deterministic(self, obs: np.ndarray) -> np.ndarray:
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+        action, _log_prob, _value = self.model.act(obs_t, deterministic=True, with_value=False)
+        return action.squeeze(0).cpu().numpy().astype(np.float32)
+
+    @torch.no_grad()
+    def value(self, obs: np.ndarray) -> float:
+        obs_t = torch.as_tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+        return float(self.model.critic_value(obs_t).item())
+
+    @torch.no_grad()
+    def values_batch(self, obs: np.ndarray) -> np.ndarray:
+        """对整批观测一次性计算状态价值（rollout 结束后补算，比逐步算快得多）。"""
+        array = np.asarray(obs, dtype=np.float32)
+        if array.ndim != 2 or array.shape[1] != self.obs_dim:
+            raise ValueError(f"obs 形状必须是 (N, {self.obs_dim})，实际为 {array.shape}")
+        obs_t = torch.as_tensor(array, dtype=torch.float32, device=self.device)
+        chunks = [self.model.critic_value(obs_t[i:i + 2048]).cpu().numpy()
+                  for i in range(0, obs_t.shape[0], 2048)]
+        values = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32)
+        return values.astype(np.float32)
+
+    def set_learning_rate(self, lr: float) -> None:
+        """设置优化器学习率（供线性退火使用）。"""
+        value = float(lr)
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"学习率必须为正的有限数值，实际为 {lr!r}")
+        for group in self.optimizer.param_groups:
+            group["lr"] = value
+        self.lr = value
+
+    # ------------------------------------------------------------ 更新
+    def update(
+        self,
+        obs: np.ndarray,
+        actions: np.ndarray,
+        log_probs: np.ndarray,
+        values: np.ndarray,
+        rewards: np.ndarray,
+        dones: np.ndarray,
+        last_value: float,
+    ) -> dict[str, float]:
+        """在一个 rollout 上做 ``epochs`` 轮 minibatch PPO 更新，返回平均损失。"""
+        obs_arr = np.asarray(obs, dtype=np.float32)
+        act_arr = np.asarray(actions, dtype=np.float32)
+        logp_arr = np.asarray(log_probs, dtype=np.float32)
+        val_arr = np.asarray(values, dtype=np.float32)
+        rew_arr = np.asarray(rewards, dtype=np.float64)
+        done_arr = np.asarray(dones, dtype=np.float64)
+        n_steps = int(obs_arr.shape[0])
+        if n_steps == 0:
+            raise ValueError("rollout 为空，无法更新")
+        if act_arr.shape != (n_steps, self.act_dim):
+            raise ValueError(f"动作数组形状 {act_arr.shape} 与 n_steps/act_dim 不一致")
+
+        # ---------------------------------------------------- GAE
+        adv = np.zeros(n_steps, dtype=np.float64)
+        last_gae = 0.0
+        for t in range(n_steps - 1, -1, -1):
+            mask = 1.0 - done_arr[t]
+            next_value = float(val_arr[t + 1]) if t + 1 < n_steps else float(last_value)
+            delta = rew_arr[t] + self.gamma * next_value * mask - float(val_arr[t])
+            last_gae = delta + self.gamma * self.gae_lambda * mask * last_gae
+            adv[t] = last_gae
+        returns = adv + val_arr.astype(np.float64)
+
+        adv_t = torch.as_tensor(adv, dtype=torch.float32, device=self.device)
+        adv_t = (adv_t - adv_t.mean()) / (adv_t.std(unbiased=False) + 1e-8)
+        ret_t = torch.as_tensor(returns, dtype=torch.float32, device=self.device)
+        obs_t = torch.as_tensor(obs_arr, dtype=torch.float32, device=self.device)
+        act_t = torch.as_tensor(act_arr, dtype=torch.float32, device=self.device)
+        old_logp_t = torch.as_tensor(logp_arr, dtype=torch.float32, device=self.device)
+
+        policy_sum = 0.0
+        value_sum = 0.0
+        entropy_sum = 0.0
+        batch_count = 0
+
+        for _epoch in range(self.epochs):
+            permutation = torch.randperm(n_steps, device=self.device)
+            for start in range(0, n_steps, self.minibatch_size):
+                idx = permutation[start:start + self.minibatch_size]
+                new_logp, entropy, value = self.model.evaluate_actions(obs_t[idx], act_t[idx])
+                log_ratio = new_logp - old_logp_t[idx]
+                ratio = log_ratio.exp()
+
+                surrogate_1 = ratio * adv_t[idx]
+                surrogate_2 = torch.clamp(ratio, 1.0 - self.clip_coef, 1.0 + self.clip_coef) * adv_t[idx]
+                policy_loss = -torch.min(surrogate_1, surrogate_2).mean()
+                value_loss = (value - ret_t[idx]).pow(2).mean()
+                entropy_mean = entropy.mean()
+
+                loss = policy_loss + self.value_coef * value_loss - self.entropy_coef * entropy_mean
+                self.optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                for name, param in self.model.named_parameters():
+                    if param.grad is not None and not torch.isfinite(param.grad).all():
+                        raise FloatingPointError(f"参数 {name} 的梯度出现 NaN/Inf")
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+                self.optimizer.step()
+
+                values_finite = (torch.isfinite(policy_loss) and torch.isfinite(value_loss)
+                                 and torch.isfinite(entropy_mean))
+                if not bool(values_finite):
+                    raise FloatingPointError(
+                        f"PPO 损失出现 NaN/Inf（policy={policy_loss.item()}, "
+                        f"value={value_loss.item()}, entropy={entropy_mean.item()}）"
+                    )
+                policy_sum += float(policy_loss.item())
+                value_sum += float(value_loss.item())
+                entropy_sum += float(entropy_mean.item())
+                batch_count += 1
+                if batch_count > 4096:  # 防御：异常配置下避免无限循环
+                    break
+            if batch_count > 4096:
+                break
+
+        return {
+            "actor_loss": policy_sum / max(1, batch_count),
+            "value_loss": value_sum / max(1, batch_count),
+            "entropy": entropy_sum / max(1, batch_count),
+        }
+
+
+# ===================================================================== 评估
+def evaluate_policy(env: RLEnv, act_fn, episodes: int = 10) -> dict[str, float]:
+    """用给定动作函数（确定性）真跑 ``episodes`` 个回合并统计成功率/平均回报。"""
+    episodes = max(1, int(episodes))
+    returns: list[float] = []
+    lengths: list[int] = []
+    successes = 0
+    for _ in range(episodes):
+        obs = env.reset()
+        episode_return = 0.0
+        steps = 0
+        info: dict[str, Any] = {}
+        for _t in range(env.max_episode_steps):
+            obs, reward, done, info = env.step(act_fn(obs))
+            episode_return += float(reward)
+            steps += 1
+            if done:
+                break
+        returns.append(episode_return)
+        lengths.append(steps)
+        successes += 1 if info.get("success") else 0
+    return {
+        "success_rate": successes / episodes,
+        "mean_return": float(np.mean(returns)) if returns else 0.0,
+        "episodes": episodes,
+        "mean_length": float(np.mean(lengths)) if lengths else 0.0,
+        "returns": [float(v) for v in returns],
+    }
+
+
+# ===================================================================== 推理
+def _load_checkpoint(path: str | Path) -> dict[str, Any]:
+    source = Path(path).expanduser()
+    if not source.exists():
+        raise FileNotFoundError(f"模型文件不存在: {source}")
+    if source.is_dir():
+        raise IsADirectoryError(f"模型路径是目录而不是文件: {source}")
+    try:
+        try:
+            checkpoint = torch.load(source, map_location="cpu", weights_only=True)
+        except TypeError:  # torch < 2.0
+            checkpoint = torch.load(source, map_location="cpu")
+    except Exception as exc:
+        raise ValueError(f"模型文件无法读取或已损坏（{source}）: {exc}") from exc
+    if not isinstance(checkpoint, dict) or checkpoint.get("format") != POLICY_FORMAT:
+        raise ValueError(f"模型文件格式不正确（期望 format={POLICY_FORMAT!r}）: {source}")
+    if checkpoint.get("format_version") != POLICY_FORMAT_VERSION:
+        raise ValueError(f"模型文件版本不受支持: {checkpoint.get('format_version')!r}")
+    for key in ("obs_dim", "act_dim", "hidden", "state_dict"):
+        if key not in checkpoint:
+            raise ValueError(f"模型文件缺少字段 {key!r}: {source}")
+    return checkpoint
+
+
+class PolicyRunner:
+    """加载 PPO 策略做确定性推理：``act(obs) -> np.ndarray(6)``，取值 [-1, 1]。
+
+    供 Lead 做推理/可视化；观测可以是 numpy 数组，也可以先用
+    :func:`observation_from_snapshot` 从 ``Simulator.snapshot()`` 构造。
+    """
+
+    def __init__(self, model_path: str | Path, *, device: str = "cpu") -> None:
+        checkpoint = _load_checkpoint(model_path)
+        self.model_path = str(Path(model_path).expanduser())
+        self.meta: dict[str, Any] = dict(checkpoint)
+        self.task = str(checkpoint.get("task", "reach"))
+        self.obs_dim = _positive_int(checkpoint["obs_dim"], "obs_dim")
+        self.act_dim = _positive_int(checkpoint["act_dim"], "act_dim")
+        self.hidden = tuple(int(h) for h in checkpoint["hidden"])
+        self.device = torch.device(device)
+        model = ActorCritic(self.obs_dim, self.act_dim, hidden=self.hidden,
+                            log_std_init=float(checkpoint.get("log_std_init", -0.5)))
+        try:
+            model.load_state_dict(checkpoint["state_dict"], strict=True)
+        except (RuntimeError, TypeError) as exc:
+            raise ValueError(f"模型权重与网络结构不匹配: {exc}") from exc
+        model.to(self.device).eval()
+        self.model = model
+
+    @torch.no_grad()
+    def act(self, obs: Any) -> np.ndarray:
+        vector = np.asarray(obs, dtype=np.float32).reshape(-1)
+        if vector.shape != (self.obs_dim,):
+            raise ValueError(f"观测维度必须是 {self.obs_dim}，实际为 {vector.shape[0]}")
+        if not np.isfinite(vector).all():
+            raise ValueError("观测包含 NaN/Inf")
+        obs_t = torch.as_tensor(vector, dtype=torch.float32, device=self.device).unsqueeze(0)
+        action, _log_prob, _value = self.model.act(obs_t, deterministic=True)
+        result = action.squeeze(0).cpu().numpy().astype(np.float32)
+        if result.shape != (self.act_dim,) or not np.isfinite(result).all():
+            raise RuntimeError("策略输出了非法动作")
+        return np.clip(result, -1.0, 1.0)
+
+    @torch.no_grad()
+    def act_batch(self, obs_batch: Any) -> np.ndarray:
+        array = np.asarray(obs_batch, dtype=np.float32)
+        if array.ndim != 2 or array.shape[1] != self.obs_dim:
+            raise ValueError(f"obs_batch 形状必须是 (N, {self.obs_dim})，实际为 {array.shape}")
+        obs_t = torch.as_tensor(array, dtype=torch.float32, device=self.device)
+        action, _log_prob, _value = self.model.act(obs_t, deterministic=True)
+        return np.clip(action.cpu().numpy().astype(np.float32), -1.0, 1.0)
+
+    def act_snapshot(self, snapshot: dict[str, Any], target: Any) -> np.ndarray:
+        """便捷方法：从 ``Simulator.snapshot()`` 构造观测并输出动作。"""
+        return self.act(observation_from_snapshot(snapshot, target, task=self.task))
+
+
+def load_policy(path: str | Path, *, device: str = "cpu") -> PolicyRunner:
+    """加载 ``.pt`` 策略文件，返回 :class:`PolicyRunner`。"""
+    return PolicyRunner(path, device=device)
+
+
+def observation_from_snapshot(
+    snapshot: dict[str, Any],
+    target: Any,
+    task: str = "reach",
+) -> np.ndarray:
+    """把 ``Simulator.snapshot()`` 字典按训练时的观测顺序拼成观测向量。
+
+    reach: ``q(6) + qd(6) + tcp.pos(3) + target(3) + gripper(1)`` = 19；
+    push: 再追加 ``物体位置(3) + 目标区中心(3)`` = 25（物体取 ``snapshot['objects'][0]``）。
+
+    ``target``：reach 为目标 TCP 点；push 为目标区中心（3 维，单位米）。
+    """
+    if task not in OBS_DIM:
+        raise ValueError(f"未知任务 {task!r}，只支持 {sorted(OBS_DIM)}")
+    if not isinstance(snapshot, dict):
+        raise TypeError(f"snapshot 必须是 dict，实际为 {type(snapshot).__name__}")
+    tgt = np.asarray(target, dtype=np.float64).reshape(-1)
+    if tgt.shape != (3,) or not np.isfinite(tgt).all():
+        raise ValueError(f"target 必须是 3 维有限数值，实际为 {target!r}")
+
+    joints = snapshot.get("joints")
+    if not isinstance(joints, list):
+        raise ValueError("snapshot['joints'] 必须是数组")
+    by_name = {item.get("name"): item for item in joints if isinstance(item, dict) and "name" in item}
+    missing = [name for name in JOINT_NAMES if name not in by_name]
+    if missing:
+        raise ValueError(f"snapshot 缺少关节 {missing}")
+    q = np.array([float(by_name[name]["pos"]) for name in JOINT_NAMES], dtype=np.float64)
+    qd = np.array([float(by_name[name]["vel"]) for name in JOINT_NAMES], dtype=np.float64)
+
+    tcp = snapshot.get("tcp")
+    if not isinstance(tcp, dict) or "pos" not in tcp:
+        raise ValueError("snapshot['tcp']['pos'] 缺失")
+    tcp_pos = np.asarray(tcp["pos"], dtype=np.float64).reshape(-1)
+    if tcp_pos.shape != (3,):
+        raise ValueError("snapshot['tcp']['pos'] 必须是 3 维")
+
+    gripper = snapshot.get("gripper")
+    if not isinstance(gripper, dict) or "opening_m" not in gripper:
+        raise ValueError("snapshot['gripper']['opening_m'] 缺失")
+    opening = float(gripper["opening_m"])
+    grip = float(np.clip(opening / GRIPPER_OPEN_M, 0.0, 1.0))
+
+    parts = [q, qd, tcp_pos, tgt, np.array([grip], dtype=np.float64)]
+    if task == "push":
+        objects = snapshot.get("objects")
+        if not isinstance(objects, list) or not objects or "pos" not in objects[0]:
+            raise ValueError("push 任务需要 snapshot['objects'][0]['pos']")
+        obj_pos = np.asarray(objects[0]["pos"], dtype=np.float64).reshape(-1)
+        parts.append(obj_pos)
+        parts.append(tgt)  # 契约：push 观测额外包含目标区中心
+    obs = np.concatenate([np.asarray(p, dtype=np.float32).reshape(-1) for p in parts])
+    if obs.shape != (OBS_DIM[task],):
+        raise ValueError(f"构造出的观测形状 {obs.shape} 与任务 {task} 的 {OBS_DIM[task]} 不一致")
+    if not np.isfinite(obs).all():
+        raise ValueError("构造出的观测包含 NaN/Inf")
+    return obs.astype(np.float32, copy=False)
+
+
+# ===================================================================== 训练器
+def _validate_config(config: dict[str, Any] | None, task: str) -> dict[str, Any]:
+    if config is None:
+        config = {}
+    if not isinstance(config, dict):
+        raise TypeError(f"config 必须是 dict 或 None，实际为 {type(config).__name__}")
+    cfg = dict(DEFAULT_CONFIG)
+    cfg.update(config)
+
+    cfg["total_updates"] = _positive_int(cfg["total_updates"], "total_updates")
+    cfg["steps_per_update"] = _positive_int(cfg["steps_per_update"], "steps_per_update")
+    cfg["epochs"] = _positive_int(cfg["epochs"], "epochs")
+    cfg["minibatch_size"] = _positive_int(cfg["minibatch_size"], "minibatch_size")
+
+    for key in ("gamma", "gae_lambda", "clip_coef", "lr", "entropy_coef",
+                "value_coef", "max_grad_norm", "log_std_init", "lr_final_scale"):
+        cfg[key] = _finite_float(cfg[key], key)
+    if not (0.0 <= cfg["gamma"] <= 1.0):
+        raise ValueError("gamma 必须在 [0, 1]")
+    if not (0.0 <= cfg["gae_lambda"] <= 1.0):
+        raise ValueError("gae_lambda 必须在 [0, 1]")
+    if not (0.0 < cfg["clip_coef"] < 1.0):
+        raise ValueError("clip_coef 必须在 (0, 1)")
+    if cfg["lr"] <= 0:
+        raise ValueError("lr 必须为正")
+    if not (0.0 < cfg["lr_final_scale"] <= 1.0):
+        raise ValueError("lr_final_scale 必须在 (0, 1]")
+    if cfg["max_grad_norm"] <= 0:
+        raise ValueError("max_grad_norm 必须为正")
+
+    hidden = cfg["hidden"]
+    if not isinstance(hidden, (list, tuple)) or len(hidden) == 0:
+        raise ValueError(f"hidden 必须是非空整数序列，实际为 {hidden!r}")
+    cfg["hidden"] = tuple(_positive_int(int(w), "hidden") for w in hidden)
+
+    cfg["eval_episodes"] = _positive_int(cfg["eval_episodes"], "eval_episodes")
+    device = str(cfg["device"])
+    if device.startswith("cuda") and not torch.cuda.is_available():
+        raise ValueError("配置要求 CUDA，但当前 PyTorch 不支持 CUDA（本机为 CPU 训练）")
+    cfg["device"] = device
+
+    for key in ("model_dir", "log_dir"):
+        value = cfg[key]
+        if value is not None and not isinstance(value, (str, Path)):
+            raise TypeError(f"{key} 必须是 str / Path / None，实际为 {type(value).__name__}")
+        cfg[key] = str(value) if value is not None else None
+
+    env_cfg = cfg["env"]
+    if env_cfg is not None and not isinstance(env_cfg, dict):
+        raise TypeError("config['env'] 必须是 dict 或 None")
+    cfg["env"] = dict(env_cfg) if env_cfg else None
+    # 顺便校验环境配置，尽早暴露错误
+    RLEnv._validate_config(cfg["env"])
+    if task not in OBS_DIM:
+        raise ValueError(f"未知任务 {task!r}")
+    return cfg
+
+
+class RLTrainer:
+    """后台线程里的真实 PPO 训练器。
+
+    典型用法::
+
+        trainer = RLTrainer(task="reach", config={"total_updates": 300}, seed=0)
+        trainer.start()
+        while trainer.status()["state"] == "running":
+            time.sleep(1.0)
+        result = trainer.result()   # model_path / task / curve / eval
+
+    ``status()['state']`` 取值 ``idle | running | done | stopped | failed``；
+    每个 update 结束后把完整状态写入 ``Data/logs/rl_train_<timestamp>.json``（防丢），
+    训练结束自动保存 ``Data/models/rl_<timestamp>.pt``，并用训练后的策略真跑
+    ``eval_episodes`` 个回合计算 ``eval``。
+    """
+
+    def __init__(self, task: str = "reach", config: dict[str, Any] | None = None, seed: int = 0) -> None:
+        if task not in OBS_DIM:
+            raise ValueError(f"未知任务 {task!r}，只支持 {sorted(OBS_DIM)}")
+        if isinstance(seed, bool) or not isinstance(seed, int):
+            raise TypeError(f"seed 必须是整数，实际为 {type(seed).__name__}")
+        self.task = str(task)
+        self.config = _validate_config(config, self.task)
+        self.seed = int(seed)
+
+        # 低配置机器：全程固定 2 个 CPU 线程
+        try:
+            torch.set_num_threads(2)
+        except (RuntimeError, ValueError):  # pragma: no cover
+            logger.warning("torch.set_num_threads(2) 失败，继续使用默认线程数")
+        self._device = torch.device(self.config["device"])
+
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._started_at: float | None = None
+        self._final_elapsed = 0.0
+        self._state = "idle"
+        self._message = "尚未开始训练"
+        self._update = 0
+        self._total_updates = int(self.config["total_updates"])
+        self._curve: list[dict[str, float]] = []
+        self._episodes = 0
+        self._steps = 0
+        self._result: dict[str, Any] | None = None
+        self._model_path: str | None = None
+        self._log_path: str | None = None
+        self._obs_dim = int(OBS_DIM[self.task])
+        self._act_dim = int(ACT_DIM)
+        self._env: RLEnv | None = None
+        self._ppo: PPO | None = None
+        self._eval: dict[str, Any] | None = None
+
+    # ------------------------------------------------------------ 公共 API
+    @property
+    def state(self) -> str:
+        with self._lock:
+            return self._state
+
+    def start(self) -> dict[str, Any]:
+        """在后台线程启动训练并立即返回状态快照。"""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise RuntimeError("训练线程已在运行，不能重复 start()")
+            self._stop_event.clear()
+            self._state = "running"
+            self._message = "正在启动 PPO 训练线程"
+            self._update = 0
+            self._curve = []
+            self._episodes = 0
+            self._steps = 0
+            self._result = None
+            self._model_path = None
+            self._eval = None
+            self._final_elapsed = 0.0
+            self._started_at = time.monotonic()
+            self._log_path = str(self._next_log_path())
+            self._thread = threading.Thread(target=self._run_safe, name="ppo-trainer", daemon=True)
+            self._thread.start()
+        return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        """请求停止训练（在当前 rollout 的下一步边界退出，约 ≤1 个 update）。"""
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                self._stop_event.set()
+                if self._state == "running":
+                    self._message = "已请求停止：等待当前 rollout 结束"
+            elif self._state == "idle":
+                self._message = "当前没有正在运行的训练"
+        return self.status()
+
+    def wait(self, timeout: float | None = None) -> dict[str, Any]:
+        """等待训练线程结束（``timeout`` 秒），返回最终状态快照。"""
+        with self._lock:
+            thread = self._thread
+        if thread is not None:
+            thread.join(timeout)
+        return self.status()
+
+    def status(self) -> dict[str, Any]:
+        """线程安全的训练状态快照（JSON 可序列化，契约字段齐全）。"""
+        with self._lock:
+            if self._state == "running" and self._started_at is not None:
+                elapsed = time.monotonic() - self._started_at
+            elif self._state == "idle":
+                elapsed = 0.0
+            else:
+                elapsed = self._final_elapsed
+            return {
+                "state": self._state,
+                "task": self.task,
+                "update": int(self._update),
+                "total_updates": int(self._total_updates),
+                "curve": [dict(item) for item in self._curve],
+                "episodes": int(self._episodes),
+                "steps": int(self._steps),
+                "elapsed_s": round(float(elapsed), 3),
+                "message": self._message,
+                "obs_dim": int(self._obs_dim),
+                "act_dim": int(self._act_dim),
+                "device": str(self._device),
+                "model_path": self._model_path,
+                "log_path": self._log_path,
+                "eval": dict(self._eval) if self._eval is not None else None,
+            }
+
+    def result(self) -> dict[str, Any]:
+        """训练结果：``model_path / task / curve / eval``（未结束时 eval 为 None）。"""
+        with self._lock:
+            if self._result is not None:
+                return {
+                    "model_path": self._result.get("model_path"),
+                    "task": self._result.get("task", self.task),
+                    "curve": [dict(item) for item in self._result.get("curve", [])],
+                    "eval": dict(self._result["eval"]) if self._result.get("eval") is not None else None,
+                    "state": self._state,
+                    "config": _to_builtin(self._result.get("config", self.config)),
+                    "elapsed_s": float(self._result.get("elapsed_s", self._final_elapsed)),
+                }
+            return {
+                "model_path": self._model_path,
+                "task": self.task,
+                "curve": [dict(item) for item in self._curve],
+                "eval": None,
+                "state": self._state,
+            }
+
+    # ------------------------------------------------------------ 后台流程
+    def _run_safe(self) -> None:
+        try:
+            self._run()
+        except Exception as exc:  # noqa: BLE001 - 后台线程必须把失败暴露到 status
+            logger.exception("PPO 训练失败")
+            with self._lock:
+                elapsed = (time.monotonic() - self._started_at) if self._started_at is not None else 0.0
+                self._final_elapsed = elapsed
+                self._state = "failed"
+                self._message = f"训练失败：{exc}"
+                self._result = {
+                    "model_path": None,
+                    "task": self.task,
+                    "curve": [dict(item) for item in self._curve],
+                    "eval": None,
+                    "config": dict(self.config),
+                    "elapsed_s": round(float(elapsed), 3),
+                    "error": str(exc),
+                }
+            try:
+                self._write_log("failed")
+            except Exception:  # pragma: no cover - 日志失败不掩盖原始错误
+                logger.exception("写入训练日志失败")
+
+    def _run(self) -> None:
+        cfg = self.config
+        torch.manual_seed(self.seed)
+        np.random.seed(self.seed)
+        self._set_message("正在创建 MuJoCo 环境并初始化 PPO")
+
+        env = RLEnv(self.task, config=cfg["env"], seed=self.seed)
+        ppo = PPO(env.obs_dim, env.act_dim, cfg)
+        with self._lock:
+            self._env = env
+            self._ppo = ppo
+            self._obs_dim = int(env.obs_dim)
+            self._act_dim = int(env.act_dim)
+
+        total_updates = int(cfg["total_updates"])
+        steps_per_update = int(cfg["steps_per_update"])
+        stopped = False
+        obs = env.reset()
+        episode_return = 0.0
+
+        self._write_log("starting")
+
+        for update in range(1, total_updates + 1):
+            if self._stop_event.is_set():
+                stopped = True
+                break
+            self._set_message(f"第 {update}/{total_updates} 次更新：采集中")
+            obs_arr, act_arr, logp_arr, rew_arr, done_arr = [], [], [], [], []
+            update_episodes: list[tuple[float, bool]] = []
+
+            for _step in range(steps_per_update):
+                if self._stop_event.is_set():
+                    stopped = True
+                    break
+                action, logp = ppo.act_rollout(obs)
+                next_obs, reward, done, info = env.step(action)
+                if not (math.isfinite(float(reward)) and np.isfinite(next_obs).all()):
+                    raise FloatingPointError("环境返回了非有限奖励/观测")
+                obs_arr.append(obs)
+                act_arr.append(action)
+                logp_arr.append(logp)
+                rew_arr.append(float(reward))
+                done_arr.append(bool(done))
+                episode_return += float(reward)
+                obs = next_obs
+                if done:
+                    update_episodes.append((episode_return, bool(info.get("success"))))
+                    episode_return = 0.0
+                    obs = env.reset()
+
+            if stopped and len(obs_arr) == 0:
+                break
+
+            self._set_message(f"第 {update}/{total_updates} 次更新：PPO 更新")
+            obs_matrix = np.asarray(obs_arr, dtype=np.float32)
+            last_value = ppo.value(obs)
+            values = ppo.values_batch(obs_matrix)
+            losses = ppo.update(
+                obs_matrix,
+                np.asarray(act_arr, dtype=np.float32),
+                np.asarray(logp_arr, dtype=np.float32),
+                values,
+                np.asarray(rew_arr, dtype=np.float64),
+                np.asarray(done_arr, dtype=np.float64),
+                last_value,
+            )
+
+            if update_episodes:
+                mean_return = float(np.mean([r for r, _s in update_episodes]))
+                success_rate = float(np.mean([1.0 if s else 0.0 for _r, s in update_episodes]))
+            else:  # 本 update 内没有完整回合（steps_per_update 很小时的边界情况）
+                mean_return = 0.0
+                success_rate = 0.0
+
+            if self.config["lr_final_scale"] < 1.0 and total_updates > 1:
+                # 线性退火：早期保持高学习率快速探索，后期降低学习率做精细收敛
+                progress = update / float(total_updates)
+                scheduled_lr = float(self.config["lr"]) * (
+                    1.0 - (1.0 - float(self.config["lr_final_scale"])) * progress
+                )
+                ppo.set_learning_rate(scheduled_lr)
+
+            with self._lock:
+                self._update = update
+                self._steps += len(obs_arr)
+                self._episodes += len(update_episodes)
+                self._curve.append({
+                    "update": int(update),
+                    "mean_return": float(mean_return),
+                    "success_rate": float(success_rate),
+                    "actor_loss": float(losses["actor_loss"]),
+                    "value_loss": float(losses["value_loss"]),
+                })
+                self._message = (
+                    f"第 {update}/{total_updates} 次更新完成："
+                    f"mean_return={mean_return:.3f}, success_rate={success_rate:.2f}, "
+                    f"actor_loss={losses['actor_loss']:.4f}, value_loss={losses['value_loss']:.4f}"
+                )
+            self._write_log("running")
+            if stopped:
+                break
+
+        if stopped and self._update == 0:
+            with self._lock:
+                self._final_elapsed = (time.monotonic() - self._started_at) if self._started_at else 0.0
+                self._state = "stopped"
+                self._message = "训练在完成第一次更新前被停止"
+                self._result = {
+                    "model_path": None,
+                    "task": self.task,
+                    "curve": [],
+                    "eval": None,
+                    "config": dict(self.config),
+                    "elapsed_s": round(float(self._final_elapsed), 3),
+                }
+            self._write_log("stopped")
+            return
+
+        # ------------------------------------------------------ 评估 + 保存
+        self._set_message("训练结束：正在用训练后的策略真跑评估回合")
+        eval_result = evaluate_policy(env, ppo.act_deterministic, episodes=int(cfg["eval_episodes"]))
+        self._set_message("正在保存模型")
+        model_path = self._save_model(ppo, eval_result)
+
+        with self._lock:
+            self._eval = eval_result
+            self._model_path = model_path
+            self._final_elapsed = (time.monotonic() - self._started_at) if self._started_at else 0.0
+            self._state = "stopped" if stopped else "done"
+            self._result = {
+                "model_path": model_path,
+                "task": self.task,
+                "curve": [dict(item) for item in self._curve],
+                "eval": eval_result,
+                "config": dict(self.config),
+                "seed": self.seed,
+                "elapsed_s": round(float(self._final_elapsed), 3),
+                "stopped": bool(stopped),
+            }
+            done_word = "已停止" if stopped else "完成"
+            self._message = (
+                f"训练{done_word}：{self._update}/{total_updates} 次更新，"
+                f"评估成功率 {eval_result['success_rate'] * 100:.0f}%"
+                f"（{eval_result['episodes']} 回合），模型已保存到 {model_path}"
+            )
+        self._write_log(self._state)
+
+    # ------------------------------------------------------------ 辅助
+    def _set_message(self, message: str) -> None:
+        with self._lock:
+            if self._state == "running":
+                self._message = str(message)
+
+    def _next_model_path(self) -> Path:
+        directory = Path(self.config["model_dir"]) if self.config["model_dir"] else Path(MODEL_DIR)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        candidate = directory / f"rl_{stamp}.pt"
+        suffix = 1
+        while candidate.exists():
+            candidate = directory / f"rl_{stamp}_{suffix}.pt"
+            suffix += 1
+        return candidate
+
+    def _next_log_path(self) -> Path:
+        directory = Path(self.config["log_dir"]) if self.config["log_dir"] else Path(LOG_DIR)
+        directory.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+        candidate = directory / f"rl_train_{stamp}.json"
+        suffix = 1
+        while candidate.exists():
+            candidate = directory / f"rl_train_{stamp}_{suffix}.json"
+            suffix += 1
+        return candidate
+
+    def _save_model(self, ppo: PPO, eval_result: dict[str, Any]) -> str:
+        target = self._next_model_path()
+        model = ppo.model
+        checkpoint = {
+            "format": POLICY_FORMAT,
+            "format_version": POLICY_FORMAT_VERSION,
+            "created_at": time.time(),
+            "torch_version": str(torch.__version__),
+            "task": self.task,
+            "obs_dim": int(ppo.obs_dim),
+            "act_dim": int(ppo.act_dim),
+            "hidden": list(ppo.hidden),
+            "log_std_init": float(ppo.log_std_init),
+            "state_dict": {k: v.detach().to("cpu") for k, v in model.state_dict().items()},
+            "config": _to_builtin(self.config),
+            "curve": _to_builtin(self._curve),
+            "eval": _to_builtin(eval_result),
+            "seed": int(self.seed),
+            "elapsed_s": float(self._final_elapsed),
+        }
+        try:
+            torch.save(checkpoint, target)
+        except OSError as exc:
+            raise OSError(f"模型保存失败（{target}）: {exc}") from exc
+        return str(target)
+
+    def _write_log(self, state: str) -> None:
+        """把当前完整状态写入日志（每个 update 一次，原子替换防止半截文件）。"""
+        path = self._log_path
+        if path is None:
+            return
+        payload = {
+            "state": state,
+            "task": self.task,
+            "seed": self.seed,
+            "config": _to_builtin(self.config),
+            "created_at": time.time(),
+            "status": self.status(),
+            "result": _to_builtin(self._result) if self._result is not None else None,
+        }
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(target.name + ".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            os.replace(tmp, target)
+        except OSError:  # pragma: no cover - 日志失败不应中断训练
+            logger.exception("写入训练日志失败: %s", target)

@@ -1,0 +1,17 @@
+# 具身智能实验室 · 后端依赖（已在 Windows 11 / Python 3.12.13 实测安装）
+# 安装：pip install -r requirements.txt
+# 国内网络较慢时：pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+mujoco==4.0.1
+numpy==2.5.5
+fastapi==0.165.0
+starlette==1.10.0
+uvicorn==0.54.0
+pydantic==2.14.4
+websockets==17.4
+opencv-python==5.1.0.95
+torch==2.15.0
+psutil==7.2.2
+# 测试
+pytest==9.2.0
+pytest-asyncio==1.5.0
+httpx==0.28.1
