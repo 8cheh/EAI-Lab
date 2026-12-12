@@ -54,7 +54,7 @@ func _build() -> void:
 	scroll.add_child(root)
 
 	# ---- 列表
-	root.add_child(UiKit.section("回放列表（GET /api/replays）"))
+	root.add_child(UiKit.section("回放记录"))
 	var list_panel := VBoxContainer.new()
 	list_panel.add_theme_constant_override("separation", 4)
 	list_summary = UiKit.label("尚未读取回放列表", 13, UiKit.TEXT_DIM)
@@ -95,7 +95,7 @@ func _build() -> void:
 	slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	slider.value_changed.connect(_on_slider_changed)
 	ctrl.add_child(slider)
-	frame_label = UiKit.label("未载入回放", 12, UiKit.TEXT_DIM)
+	frame_label = UiKit.mono("未载入回放", 12, UiKit.TEXT_DIM)
 	frame_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	play_btn = UiKit.button("播放", _toggle_play, UiKit.ACCENT_GREEN)
 	play_btn.disabled = true
@@ -142,12 +142,11 @@ func _build() -> void:
 func _refresh_list() -> void:
 	var r: Dictionary = await ApiUtil.fetch_array("/api/replays")
 	if not bool(r.get("ok", false)):
-		list_summary.text = "读取 /api/replays 失败：%s" % ApiUtil.error_text(r)
+		list_summary.text = "读取回放列表失败：%s" % ApiUtil.error_text(r)
 		list_summary.add_theme_color_override("font_color", UiKit.ERROR)
 		_clear(list_box)
 		var tip := UiKit.label(
-			"当前后端的列表接口返回错误。可点「扫描已有回放编号」：逐个请求 " +
-			"/api/replays/{id}/frames，只显示真实存在、可读取的回放。", 11, UiKit.TEXT_DIM)
+			"列表接口返回错误，可点「扫描已有回放编号」尝试逐号恢复可读回放。", 11, UiKit.TEXT_DIM)
 		tip.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		list_box.add_child(tip)
 		return

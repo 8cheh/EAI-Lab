@@ -79,6 +79,10 @@ class MedalService:
     def add_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
         self._listeners.append(fn)
 
+    def remove_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        if fn in self._listeners:
+            self._listeners.remove(fn)
+
     def award(self, key: str, note: str = "") -> dict[str, Any] | None:
         """授予勋章；返回新授予的勋章信息，已拥有返回 None。"""
         med = MEDAL_MAP.get(key)

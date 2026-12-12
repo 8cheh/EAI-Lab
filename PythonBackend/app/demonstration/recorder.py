@@ -83,7 +83,7 @@ class DemonstrationRecorder:
                 },
                 "gripper": snap["gripper"]["opening_m"],
                 "action_q": ctrl_q,
-                "action_gripper": float(sim.current_gripper_opening()),
+                "action_gripper": float(sim.current_gripper_command()),
                 "objects": [{"id": o["id"], "pos": o["pos"], "quat": o["quat"]}
                             for o in snap["objects"]],
                 "bodies": snap.get("bodies", []),
@@ -111,8 +111,14 @@ class DemonstrationRecorder:
             raise RuntimeError("录制期间没有采集到任何帧（仿真可能处于暂停状态）")
 
         now = time.time()
-        name = f"demo_{time.strftime('%Y%m%d_%H%M%S', time.localtime(now))}"
+        stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(now))
+        name = f"demo_{stamp}"
         path = DEMO_DIR / f"{name}.jsonl.gz"
+        idx = 0
+        while path.exists():
+            idx += 1
+            name = f"demo_{stamp}_{idx}"
+            path = DEMO_DIR / f"{name}.jsonl.gz"
         duration = float(frames[-1]["t"]) - float(frames[0]["t"])
         with gzip.open(path, "wt", encoding="utf-8") as f:
             f.write(json.dumps({

@@ -209,6 +209,15 @@ class Simulator:
             ]))
         return (FINGER_CLOSED - q) * 2.0
 
+    def current_gripper_command(self) -> float:
+        """返回夹爪执行器当前的目标开口（米）。"""
+        with self.lock:
+            q_cmd = float(np.mean([
+                self.data.ctrl[self._actuator_index["aGripL"]],
+                self.data.ctrl[self._actuator_index["aGripR"]],
+            ]))
+        return (FINGER_CLOSED - q_cmd) * 2.0
+
     def joint_positions(self) -> np.ndarray:
         with self.lock:
             return np.array([self.data.qpos[self._joint_qpos_adr[n]] for n in JOINT_NAMES])
@@ -426,7 +435,7 @@ class Simulator:
                 "paused": bool(self.paused),
                 "joints": joints,
                 "gripper": {"opening_m": float((FINGER_CLOSED - grip) * 2.0),
-                            "command_m": float(self.current_gripper_opening())},
+                            "command_m": float(self.current_gripper_command())},
                 "tcp": {"pos": tcp, "quat": tcp_quat, "euler": [roll, pitch, yaw]},
                 "objects": objects,
                 "bodies": self.bodies_snapshot(),

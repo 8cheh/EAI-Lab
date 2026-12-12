@@ -79,7 +79,7 @@ func _build() -> void:
 	root.add_child(UiKit.panel(rec))
 
 	# ---- 列表
-	root.add_child(UiKit.section("示教列表（GET /api/demos）"))
+	root.add_child(UiKit.section("示教数据集"))
 	var list_panel := VBoxContainer.new()
 	list_panel.add_theme_constant_override("separation", 4)
 	list_summary = UiKit.label("尚未读取", 13, UiKit.TEXT_DIM)
@@ -325,6 +325,12 @@ func _fill_detail(d: Dictionary) -> void:
 
 
 func _delete(demo_id: int) -> void:
+	UiKit.confirm(self, "删除示教数据",
+		"确定永久删除示教 #%d 及对应的轨迹记录吗？此操作不可撤销。" % demo_id,
+		func() -> void: _do_delete(demo_id))
+
+
+func _do_delete(demo_id: int) -> void:
 	var r: Dictionary = await ApiUtil.request("DELETE", "/api/demos/%d" % demo_id)
 	if not bool(r.get("ok", false)):
 		_set_status("删除示教 %d 失败：%s" % [demo_id, ApiUtil.error_text(r)], UiKit.ERROR)

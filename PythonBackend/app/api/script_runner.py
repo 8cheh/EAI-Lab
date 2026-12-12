@@ -26,11 +26,14 @@ class ScriptRunner:
         self._thread: threading.Thread | None = None
         self._lock = threading.RLock()
         self._started_at = 0.0
+        self._ended_at: float | None = None
         self._state = "idle"
         self._exit_code: int | None = None
         self._last_error: str | None = None
         self._script_path: Path | None = None
         self._stop_requested = False
+        self._done_emitted = False
+        self._seq = 0
 
     def _emit(self, payload: dict[str, Any]) -> None:
         if self.on_output is not None:
@@ -46,28 +49,42 @@ class ScriptRunner:
 
     def status(self) -> dict[str, Any]:
         with self._lock:
+            end_t = self._ended_at if self._ended_at is not None else time.time()
             return {
                 "state": self._state,
                 "running": self.running,
                 "exit_code": self._exit_code,
-                "elapsed_s": (time.time() - self._started_at) if self._started_at else 0.0,
+                "elapsed_s": max(0.0, end_t - self._started_at) if self._started_at else 0.0,
                 "script_path": str(self._script_path) if self._script_path else None,
                 "last_error": self._last_error,
             }
+
+    def _emit_done_once(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            if self._done_emitted:
+                return
+            self._done_emitted = True
+        self._emit(payload)
 
     def run(self, code: str, *, server_url: str, timeout_s: float | None = None) -> dict[str, Any]:
         with self._lock:
             if self.running:
                 raise RuntimeError("已有脚本在运行，请先停止")
             stamp = time.strftime("%Y%m%d_%H%M%S")
-            path = SCRIPT_DIR / f"script_{stamp}.py"
+            self._seq += 1
+            path = SCRIPT_DIR / f"script_{stamp}_{self._seq}.py"
+            while path.exists():
+                self._seq += 1
+                path = SCRIPT_DIR / f"script_{stamp}_{self._seq}.py"
             path.write_text(code, encoding="utf-8")
             self._script_path = path
             self._started_at = time.time()
+            self._ended_at = None
             self._state = "running"
             self._exit_code = None
             self._last_error = None
             self._stop_requested = False
+            self._done_emitted = False
 
             env = dict(os.environ)
             backend_root = str(Path(__file__).resolve().parents[2])
@@ -97,7 +114,8 @@ class ScriptRunner:
         return self.status()
 
     def _pump(self, proc: subprocess.Popen, timeout_s: float | None) -> None:
-        deadline = time.time() + (timeout_s or SETTINGS.script_timeout_s)
+        effective_timeout = float(timeout_s) if timeout_s is not None else SETTINGS.script_timeout_s
+        deadline = time.time() + effective_timeout
 
         def read_stream(stream, name: str) -> None:
             if stream is None:
@@ -122,6 +140,8 @@ class ScriptRunner:
         with self._lock:
             user_stopped = self._stop_requested
             self._exit_code = code
+            if self._ended_at is None:
+                self._ended_at = time.time()
             if user_stopped:
                 # 用户主动停止：保持 stopped，不把"被终止"说成脚本失败
                 self._state = "stopped"
@@ -129,14 +149,14 @@ class ScriptRunner:
             else:
                 self._state = "timeout" if timed_out else ("done" if code == 0 else "failed")
                 if timed_out:
-                    self._last_error = f"脚本超时（>{SETTINGS.script_timeout_s:.0f} s）已被强制结束"
+                    self._last_error = f"脚本超时（>{effective_timeout:.1f} s）已被强制结束"
                 elif code != 0:
                     self._last_error = f"脚本退出码 {code}"
         if user_stopped:
-            self._emit({"stream": "system", "line": "脚本已被用户停止", "done": True,
-                        "exit_code": code, "state": "stopped"})
+            self._emit_done_once({"stream": "system", "line": "脚本已被用户停止", "done": True,
+                                  "exit_code": code, "state": "stopped"})
         else:
-            self._emit({
+            self._emit_done_once({
                 "stream": "system",
                 "line": ("脚本超时，已强制结束" if timed_out else f"脚本结束，退出码 {code}"),
                 "done": True,
@@ -168,6 +188,8 @@ class ScriptRunner:
         with self._lock:
             self._state = "stopped"
             self._last_error = "用户手动停止"
-        self._emit({"stream": "system", "line": "脚本已被用户停止", "done": True,
-                    "exit_code": proc.returncode, "state": "stopped"})
+            if self._ended_at is None:
+                self._ended_at = time.time()
+        self._emit_done_once({"stream": "system", "line": "脚本已被用户停止", "done": True,
+                              "exit_code": proc.returncode, "state": "stopped"})
         return self.status()

@@ -18,6 +18,9 @@ func _ready() -> void:
 	add_theme_constant_override("separation", 8)
 	_build()
 	AppState.state_changed.connect(_on_state)
+	AppState.model_changed.connect(_on_model)
+	if not AppState.model.is_empty():
+		_on_model(AppState.model)
 
 func _build() -> void:
 	var scroll := UiKit.scroll()
@@ -76,7 +79,7 @@ func _build() -> void:
 	root.add_child(UiKit.section("轨迹与执行状态"))
 	var inf := VBoxContainer.new()
 	inf.add_theme_constant_override("separation", 4)
-	plan_result = UiKit.label("尚未规划", 13)
+	plan_result = UiKit.mono("尚未规划", 13)
 	plan_result.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	motion_label = UiKit.label("运动：空闲", 13)
 	status_label = UiKit.label("", 12, UiKit.TEXT_DIM)
@@ -96,6 +99,16 @@ func _build() -> void:
 		UiKit.button("恢复仿真", func(): Api.cmd("sim.pause", {"paused": false}), UiKit.ACCENT_GREEN),
 	]))
 	root.add_child(UiKit.panel(inf))
+
+func _on_model(model: Dictionary) -> void:
+	var robot: Dictionary = model.get("robot", {})
+	var joints: Array = robot.get("joints", [])
+	for i in min(6, joints.size()):
+		var j: Dictionary = joints[i]
+		if i < joint_inputs.size():
+			joint_inputs[i].min_value = rad_to_deg(float(j.get("min_rad", -PI)))
+			joint_inputs[i].max_value = rad_to_deg(float(j.get("max_rad", PI)))
+
 
 func _sync_joints() -> void:
 	var js: Array = AppState.joints()

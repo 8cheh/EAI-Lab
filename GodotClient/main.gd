@@ -75,18 +75,22 @@ var brand_subtitle: Label
 var scene_pill: PanelContainer
 var conn_dot: Panel
 var header_dot: Panel
-# 实验流程条
-var flow_panel: PanelContainer
+# 实验流程条（合并进页眉）
+var left_margin: MarginContainer
 var left_pane: VBoxContainer
 var right_pane: VBoxContainer
 var flow_row: HBoxContainer
-var flow_compact: Label
+var flow_sep: Control
 var flow_summary: Label
-var flow_toggle: Button
 var _flow_buttons: Array[Button] = []
 var _flow_states: Array[int] = []
-var _flow_expanded := true
-var _flow_auto_collapsed := false
+# 折叠式工作区页签栏
+var _tab_buttons: Array[Button] = []
+var _tab_bar_box: HFlowContainer
+# 勋章弹窗 Toast
+var _toast_card: PanelContainer
+var _toast_label: Label
+var _toast_tween: Tween = null
 # 新手任务卡
 var quest_box: VBoxContainer
 var quest_title: Label
@@ -122,7 +126,8 @@ var _last_object_ids: String = ""
 var _display_refreshing: bool = false
 var _quest_time: float = 0.0
 var _quest_busy: bool = false
-var _quest_expanded := true
+var _quest_expanded := false
+var _perf_poll_accum: float = 0.0
 var _tab_fade: Tween = null
 var _conn_connected := false
 var _conn_error := ""
@@ -138,10 +143,12 @@ func _ready() -> void:
 	AppState.replay_frame_requested.connect(_on_replay_frame)
 	AppState.replay_mode_changed.connect(_on_replay_mode)
 	Api.connection_changed.connect(_on_connection)
+	Api.medal_received.connect(_on_medal_toast)
 	resized.connect(_apply_responsive_layout)
 	_on_connection(Api.connected)
 	_on_replay_mode(AppState.replay_active)
 	_apply_responsive_layout.call_deferred()
+	_refresh_perf.call_deferred()
 	# 补一次：若 hello / model 在 _build_ui 期间就已到达，信号不会重放，
 	# 这里按已有 AppState.model 建一次 3D 场景（与 control_tab 的补数据做法一致），
 	# 避免偶发的「3D 视图空白」。
@@ -176,6 +183,9 @@ func _ready() -> void:
 	# 鲁棒性自检：EAI_TAB_CYCLE=1 时每 1.2 s 自动切一个标签页，用于长跑查脚本错误
 	if OS.get_environment("EAI_TAB_CYCLE") == "1":
 		_cycle_tabs.call_deferred()
+	# 界面自检：EAI_UI_DEBUG=1 时打印页签是否被裁切（复核 11 个页签用）
+	if OS.get_environment("EAI_UI_DEBUG") == "1":
+		_ui_debug.call_deferred()
 
 func _cycle_tabs() -> void:
 	var n := tab_container.get_tab_count()
@@ -183,29 +193,30 @@ func _cycle_tabs() -> void:
 	while is_inside_tree():
 		await get_tree().create_timer(1.2).timeout
 		i = (i + 1) % maxi(n, 1)
-		tab_container.current_tab = i
+		_goto_tab(i)
 		print("TAB_CYCLE -> ", i, " ", tab_container.get_tab_title(i),
 			" connected=", Api.connected, " states=", Api.state_count,
 			" err=", Api.last_error)
-	# 界面自检：EAI_UI_DEBUG=1 时打印页签是否被裁切（复核 11 个页签用）
-	if OS.get_environment("EAI_UI_DEBUG") == "1":
-		_ui_debug.call_deferred()
 
 
 # ================================================================== 构造
 func _build_ui() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
-	# 顶层 VBox：页眉 / 实验流程条 / 主体（左 3D + 右控制台）/ 底部状态栏
+	var bg := ColorRect.new()
+	bg.color = UiKit.BG_DARK
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	bg.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	add_child(bg)
+	# 顶层 VBox：紧凑单行页眉 / 主体（左 3D + 右控制台）/ 底部状态栏
 	var root := VBoxContainer.new()
 	root.set_anchors_preset(Control.PRESET_FULL_RECT)
 	root.add_theme_constant_override("separation", 0)
 	add_child(root)
 	_build_header(root)
-	_build_flow(root)
 	var split := HBoxContainer.new()
 	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	split.add_theme_constant_override("separation", 4)
+	split.add_theme_constant_override("separation", 6)
 	root.add_child(split)
 	_build_left(split)
 	_build_right(split)
@@ -218,12 +229,11 @@ func _build_header(parent: Control) -> void:
 	var header := PanelContainer.new()
 	header.custom_minimum_size = Vector2(0, 50)
 	var hsb := StyleBoxFlat.new()
-	hsb.bg_color = Color("#0a1017")
-	hsb.border_color = Color("#25384a")
-	hsb.border_width_top = 1
+	hsb.bg_color = Color("#080c12")
+	hsb.border_color = UiKit.BORDER_SOFT
 	hsb.border_width_bottom = 1
-	hsb.shadow_color = Color(0, 0, 0, 0.42)
-	hsb.shadow_size = 7
+	hsb.shadow_color = Color(0, 0, 0, 0.40)
+	hsb.shadow_size = 6
 	hsb.shadow_offset = Vector2(0, 2)
 	hsb.content_margin_left = 14
 	hsb.content_margin_right = 12
@@ -235,7 +245,7 @@ func _build_header(parent: Control) -> void:
 	row.add_theme_constant_override("separation", 10)
 	header.add_child(row)
 
-	# 品牌区：3px 主色竖条 + 加粗中文 + 更小的英文副题，形成字号/字重层次
+	# 品牌区：3px 主色竖条 + 加粗中文 + 英文副题
 	var bar := Panel.new()
 	var bar_sb := StyleBoxFlat.new()
 	bar_sb.bg_color = UiKit.ACCENT_GREEN
@@ -250,82 +260,26 @@ func _build_header(parent: Control) -> void:
 	var brand := VBoxContainer.new()
 	brand.add_theme_constant_override("separation", -3)
 	row.add_child(brand)
-	var brand_title := UiKit.bold("具身智能实验室", 18, UiKit.TEXT)
+	var brand_title := UiKit.bold("具身智能实验室", 17, UiKit.TEXT)
 	brand_title.tooltip_text = "Embodied AI Laboratory · 本机 MuJoCo + PyTorch 真机仿真"
 	brand.add_child(brand_title)
 	brand_subtitle = UiKit.label("EMBODIED AI LABORATORY", 9, UiKit.TEXT_DIM)
 	brand.add_child(brand_subtitle)
-	row.add_child(_vline(22))
 
-	var hspace := Control.new()
-	hspace.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_child(hspace)
-
-	# 场景胶囊：低对比底 + dim 文字，比连接状态弱一级
-	header_scene = UiKit.label("场景 —", 11, UiKit.TEXT_DIM)
-	scene_pill = UiKit.pill(header_scene)
-	scene_pill.tooltip_text = "当前 MuJoCo 场景与物体数量（来自 /api/robot/model）"
-	row.add_child(scene_pill)
-
-	# 回放模式徽章：进入回放后 3D 视图冻结，切到其它页签也能看到全局提示
-	header_mode = UiKit.label("回放模式 · 3D 已冻结", 11, UiKit.WARN)
-	mode_pill = UiKit.pill(header_mode, Color(UiKit.WARN.r, UiKit.WARN.g, UiKit.WARN.b, 0.55),
-		Color(UiKit.WARN.r, UiKit.WARN.g, UiKit.WARN.b, 0.12))
-	mode_pill.tooltip_text = "训练回放正在显示历史帧；返回「训练回放」页点击「退出回放」恢复实时仿真"
-	mode_pill.visible = AppState.replay_active
-	row.add_child(mode_pill)
-
-	# 连接胶囊：状态点 + 文字（颜色由 _sync_conn 统一维护）
-	header_dot = UiKit.dot(UiKit.WARN, 7)
-	header_conn = UiKit.label("连接中", 12, UiKit.WARN)
-	var conn_row := UiKit.hbox([header_dot, header_conn], 6)
-	row.add_child(UiKit.pill(conn_row))
-
-	# FPS 与勋章：更克制的次级信息（小字号、mono、无填充底）
-	header_fps = UiKit.mono("FPS —", 11, UiKit.TEXT_MUTED)
-	header_fps.tooltip_text = "渲染帧率（Godot 实测；目标 1600×900 ≥ 55 FPS）"
-	row.add_child(_vline(16))
-	row.add_child(header_fps)
-	header_medals = _flat_btn("★ —/18", func(): _goto_tab(10), Vector2(70, 22),
-		"勋章墙：已获得 / 总数（点击打开）", 11)
-	row.add_child(header_medals)
-	var help_btn := _flat_btn("?", _show_help, Vector2(26, 26), "帮助与快捷键（F1）", 13)
-	help_btn.add_theme_font_override("font", UiKit.bold_font())
-	help_btn.add_theme_color_override("font_color", UiKit.TEXT)
-	row.add_child(help_btn)
-
-
-# ------------------------------------------------------------- 实验流程条
-func _build_flow(parent: Control) -> void:
-	flow_panel = PanelContainer.new()
-	flow_panel.custom_minimum_size = Vector2(0, 42)
-	var sb := UiKit.flat(Color("#0b121b"), Color("#223347"), 0, 1, Vector4(14, 4, 10, 4))
-	sb.border_width_top = 1
-	sb.border_width_bottom = 1
-	sb.shadow_color = Color(0, 0, 0, 0.34)
-	sb.shadow_size = 5
-	sb.shadow_offset = Vector2(0, 2)
-	flow_panel.add_theme_stylebox_override("panel", sb)
-	parent.add_child(flow_panel)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
-	flow_panel.add_child(row)
-
-	row.add_child(UiKit.label("◇", 11, UiKit.ACCENT_GREEN))
-	row.add_child(UiKit.label("实验流程", 11, UiKit.TEXT_DIM))
-	flow_summary = UiKit.mono("0/5", 11, UiKit.ACCENT_GREEN)
-	flow_summary.tooltip_text = "已完成的实验流程阶段 / 5（数据来自 /api/progress）"
-	row.add_child(flow_summary)
-	row.add_child(_vline(16))
-
+	# 内嵌实验流程步进器（宽屏可见，避免第二行顶栏浪费垂直空间）
+	flow_sep = _vline(20)
+	row.add_child(flow_sep)
 	flow_row = HBoxContainer.new()
-	flow_row.add_theme_constant_override("separation", 4)
+	flow_row.add_theme_constant_override("separation", 3)
 	flow_row.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	row.add_child(flow_row)
+	flow_summary = UiKit.mono("0/5", 11, UiKit.ACCENT_GREEN)
+	flow_summary.tooltip_text = "已完成实验流程阶段 / 5"
+	flow_row.add_child(flow_summary)
 	for i in FLOW_PHASES.size():
 		var ph: Dictionary = FLOW_PHASES[i]
 		if i > 0:
-			var arrow := UiKit.label("→", 10, UiKit.TEXT_MUTED)
+			var arrow := UiKit.label("›", 11, UiKit.TEXT_MUTED)
 			arrow.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 			flow_row.add_child(arrow)
 		var b := _flat_btn("%s %s" % [str(ph.get("icon", "")), str(ph.get("name", ""))],
@@ -334,50 +288,65 @@ func _build_flow(parent: Control) -> void:
 		flow_row.add_child(b)
 		_flow_buttons.append(b)
 
-	# 折叠后只显示「下一步 …」，点展开恢复 5 步
-	flow_compact = UiKit.label("正在读取实验流程…", 11, UiKit.TEXT_MUTED)
-	flow_compact.visible = false
-	flow_compact.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
-	flow_compact.clip_text = true
-	row.add_child(flow_compact)
+	var hspace := Control.new()
+	hspace.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(hspace)
 
-	var spacer := Control.new()
-	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	row.add_child(spacer)
-	flow_toggle = _flat_btn("收起", _toggle_flow, Vector2(46, 22), "折叠 / 展开实验流程条", 10)
-	flow_toggle.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	row.add_child(flow_toggle)
+	# 场景胶囊
+	header_scene = UiKit.label("场景 —", 11, UiKit.TEXT_DIM)
+	scene_pill = UiKit.pill(header_scene)
+	scene_pill.tooltip_text = "当前 MuJoCo 场景与物体数量"
+	row.add_child(scene_pill)
 
+	# 回放模式徽章
+	header_mode = UiKit.label("回放模式 · 3D 已冻结", 11, UiKit.WARN)
+	mode_pill = UiKit.pill(header_mode, Color(UiKit.WARN.r, UiKit.WARN.g, UiKit.WARN.b, 0.55),
+		Color(UiKit.WARN.r, UiKit.WARN.g, UiKit.WARN.b, 0.12))
+	mode_pill.tooltip_text = "训练回放正在显示历史帧；返回「训练回放」页点击「退出回放」恢复实时仿真"
+	mode_pill.visible = AppState.replay_active
+	row.add_child(mode_pill)
 
-func _toggle_flow() -> void:
-	_flow_expanded = not _flow_expanded
-	flow_row.visible = _flow_expanded
-	flow_compact.visible = not _flow_expanded
-	flow_toggle.text = "收起" if _flow_expanded else "展开"
-	flow_panel.custom_minimum_size = Vector2(0, 42 if _flow_expanded else 28)
+	# 连接胶囊
+	header_dot = UiKit.dot(UiKit.WARN, 7)
+	header_conn = UiKit.label("连接中", 12, UiKit.WARN)
+	var conn_row := UiKit.hbox([header_dot, header_conn], 6)
+	row.add_child(UiKit.pill(conn_row))
+
+	header_fps = UiKit.mono("FPS —", 11, UiKit.TEXT_MUTED)
+	header_fps.tooltip_text = "渲染帧率（Godot 实测）"
+	row.add_child(_vline(16))
+	row.add_child(header_fps)
+	header_medals = _flat_btn("★ —/18", func(): _goto_tab(10), Vector2(70, 24),
+		"勋章墙：已获得 / 总数（点击打开）", 11)
+	row.add_child(header_medals)
+	var guide_hdr := _flat_btn("引导", _show_welcome, Vector2(44, 24), "打开新手引导", 11)
+	row.add_child(guide_hdr)
+	var help_btn := _flat_btn("?", _show_help, Vector2(26, 26), "帮助与快捷键（F1）", 13)
+	help_btn.add_theme_font_override("font", UiKit.bold_font())
+	help_btn.add_theme_color_override("font_color", UiKit.TEXT)
+	row.add_child(help_btn)
 
 
 # ------------------------------------------------------------- 左侧 3D 区
 func _build_left(split: Control) -> void:
-	# 左侧整体留出边距，避免工具条 / 卡片贴住窗口边缘
-	var margin := MarginContainer.new()
-	margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	margin.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	margin.size_flags_stretch_ratio = 1.25
-	margin.add_theme_constant_override("margin_left", 8)
-	margin.add_theme_constant_override("margin_right", 2)
-	margin.add_theme_constant_override("margin_top", 6)
-	margin.add_theme_constant_override("margin_bottom", 6)
-	split.add_child(margin)
+	left_margin = MarginContainer.new()
+	left_margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	left_margin.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	left_margin.size_flags_stretch_ratio = 1.25
+	left_margin.add_theme_constant_override("margin_left", 8)
+	left_margin.add_theme_constant_override("margin_right", 2)
+	left_margin.add_theme_constant_override("margin_top", 8)
+	left_margin.add_theme_constant_override("margin_bottom", 8)
+	split.add_child(left_margin)
 	var left := VBoxContainer.new()
 	left_pane = left
 	left.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	left.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	left.custom_minimum_size = Vector2(400, 0)
 	left.add_theme_constant_override("separation", 6)
-	margin.add_child(left)
+	left_margin.add_child(left)
 
-	# ---- 工具条：视角 / 演示 / 说明 三组，组间竖向分隔线
+	# ---- 精简工具条：相机视角 / 演示 / 视图选项
 	var toolbar := HBoxContainer.new()
 	toolbar.add_theme_constant_override("separation", 6)
 	left.add_child(toolbar)
@@ -385,13 +354,13 @@ func _build_left(split: Control) -> void:
 	var cam_defs := [
 		["环绕", "orbit", "第三人称环绕视角（快捷键 1）：相机绕工件旋转"],
 		["俯视", "top", "俯视视角（快捷键 2）：从正上方看工作台"],
-		["自由", "free", "自由相机（快捷键 3）：右键拖动转动视线"],
+		["自由", "free", "自由相机（快捷键 3）：右键拖动转向 + WASD/QE 移动"],
 		["腕部", "wrist", "腕部第一人称（快捷键 4）：跟随末端执行器"],
 	]
 	for d in cam_defs:
 		var mode := str(d[1])
 		var b: Button = UiKit.button(str(d[0]), func(): _set_cam(mode))
-		b.custom_minimum_size = Vector2(50, 24)
+		b.custom_minimum_size = Vector2(48, 26)
 		b.add_theme_font_size_override("font_size", 11)
 		b.tooltip_text = str(d[2])
 		_cam_buttons[mode] = b
@@ -402,81 +371,69 @@ func _build_left(split: Control) -> void:
 	cam_pill.tooltip_text = "当前相机模式（快捷键 1–4 切换）"
 	toolbar.add_child(cam_pill)
 	toolbar.add_child(_vline(18))
-	toolbar.add_child(_group_caption("演示"))
 	var demo_btn: Button = UiKit.button("演示动作", _demo_motion, UiKit.ACCENT)
-	demo_btn.custom_minimum_size = Vector2(72, 24)
+	demo_btn.custom_minimum_size = Vector2(74, 26)
 	demo_btn.add_theme_font_size_override("font_size", 11)
 	demo_btn.tooltip_text = "依次执行 4 组关节动作（约 6 秒），快速确认仿真正在运行"
 	toolbar.add_child(demo_btn)
-	var guide_btn: Button = UiKit.button("引导", _show_welcome)
-	guide_btn.custom_minimum_size = Vector2(48, 24)
-	guide_btn.add_theme_font_size_override("font_size", 11)
-	guide_btn.tooltip_text = "重新打开新手引导（分步说明）"
-	toolbar.add_child(guide_btn)
 	toolbar.add_child(_vline(18))
-	toolbar.add_child(_group_caption("说明"))
 	labels_check = CheckBox.new()
 	labels_check.text = "物体标签"
 	labels_check.button_pressed = false
 	labels_check.add_theme_font_size_override("font_size", 11)
-	labels_check.tooltip_text = "在 3D 视图中显示物体名称 / 世界坐标标签"
+	labels_check.tooltip_text = "在 3D 视图中显示物体名称与颜色标签"
 	labels_check.toggled.connect(func(on: bool):
 		if lab_view != null:
 			lab_view.set_labels_visible(on))
 	toolbar.add_child(labels_check)
-	# 光影画质：SDFGI 实时全局光照档位，低配机器可关。
 	gi_option = OptionButton.new()
 	for gi_label in ["光影·关", "光影·均衡", "光影·高"]:
 		gi_option.add_item(gi_label)
 	gi_option.selected = 1
-	gi_option.add_theme_font_size_override("font_size", 10)
-	gi_option.custom_minimum_size = Vector2(78, 24)
-	gi_option.tooltip_text = "实时全局光照（SDFGI）画质：关/均衡/高。低配或 Compatibility 渲染器建议选「关」。\n也可用环境变量 EAI_GI=0/1/2 在启动前设定。"
+	gi_option.add_theme_font_size_override("font_size", 11)
+	gi_option.custom_minimum_size = Vector2(82, 26)
+	gi_option.tooltip_text = "实时全局光照（SDFGI）画质：关/均衡/高"
 	gi_option.item_selected.connect(func(idx: int):
 		if lab_view != null and lab_view.has_method("set_gi_quality"):
 			lab_view.set_gi_quality(idx))
 	toolbar.add_child(gi_option)
-	var f1_btn := _flat_btn("F1 帮助", _show_help, Vector2(62, 24), "F1：查看全部快捷键与操作说明", 10)
-	toolbar.add_child(f1_btn)
 	var flex0 := Control.new()
 	flex0.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	toolbar.add_child(flex0)
 
-	# ---- 新手任务卡（与运动横幅同一套卡片样式：图标 + 标题栏 + 细进度条）
+	# ---- 紧凑任务条（默认折叠为单行，点「展开」查看 6 步明细）
 	var qv := VBoxContainer.new()
-	qv.add_theme_constant_override("separation", 3)
+	qv.add_theme_constant_override("separation", 4)
 	var qhead := HBoxContainer.new()
-	qhead.add_theme_constant_override("separation", 6)
+	qhead.add_theme_constant_override("separation", 8)
 	qhead.add_child(UiKit.label("◆", 11, UiKit.ACCENT_GREEN))
 	quest_title = UiKit.bold("新手任务", 12, UiKit.TEXT)
 	qhead.add_child(quest_title)
-	quest_progress = UiKit.mono("—/—", 11, UiKit.ACCENT_GREEN)
-	quest_progress.tooltip_text = "已完成任务 / 总任务（数据来自 /api/progress）"
+	quest_progress = UiKit.mono("0/6", 11, UiKit.ACCENT_GREEN)
+	quest_progress.tooltip_text = "已完成任务 / 总任务"
 	qhead.add_child(quest_progress)
-	var qspace := Control.new()
-	qspace.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	qhead.add_child(qspace)
-	quest_toggle = _flat_btn("收起", _toggle_quest, Vector2(44, 20), "折叠 / 展开新手任务列表", 10)
-	qhead.add_child(quest_toggle)
-	qv.add_child(qhead)
 	quest_bar = ProgressBar.new()
 	quest_bar.show_percentage = false
 	quest_bar.max_value = 100.0
 	quest_bar.value = 0.0
-	quest_bar.custom_minimum_size = Vector2(0, 3)
-	quest_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	quest_bar.tooltip_text = "新手任务完成度"
-	qv.add_child(quest_bar)
-	quest_next = UiKit.label("正在读取任务进度…", 10, UiKit.TEXT_DIM)
+	quest_bar.custom_minimum_size = Vector2(72, 4)
+	quest_bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	qhead.add_child(quest_bar)
+	quest_next = UiKit.label("正在读取任务进度…", 11, UiKit.TEXT_DIM)
+	quest_next.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	quest_next.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	quest_next.clip_text = true
-	qv.add_child(quest_next)
+	qhead.add_child(quest_next)
+	quest_toggle = _flat_btn("展开", _toggle_quest, Vector2(44, 22), "展开 / 折叠新手任务明细", 10)
+	qhead.add_child(quest_toggle)
+	qv.add_child(qhead)
 	quest_steps = VBoxContainer.new()
-	quest_steps.add_theme_constant_override("separation", 1)
+	quest_steps.add_theme_constant_override("separation", 2)
+	quest_steps.visible = false
 	qv.add_child(quest_steps)
-	left.add_child(UiKit.panel(qv, 8))
+	left.add_child(UiKit.panel(qv, 7))
 
-	# ---- 运动横幅卡（机械臂正在动时出现，绿色调卡片）
+	# ---- 运动横幅卡
 	var mrow := HBoxContainer.new()
 	mrow.add_theme_constant_override("separation", 8)
 	mrow.add_child(UiKit.label("▶", 10, UiKit.ACCENT_GREEN.lightened(0.6)))
@@ -491,18 +448,22 @@ func _build_left(split: Control) -> void:
 	motion_card.visible = false
 	left.add_child(motion_card)
 
-	# ---- 3D 视图（1px 描边画框，工程仪器感）
+	# ---- 3D 视图（画框 + 勋章浮动 Toast）
 	var frame := PanelContainer.new()
 	frame.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	frame.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	frame.add_theme_stylebox_override("panel",
-		UiKit.flat(Color("#070b11"), Color("#22303f"), 0, 1, Vector4(1, 1, 1, 1)))
+		UiKit.flat(Color("#06090e"), UiKit.BORDER, 8, 1, Vector4(1, 1, 1, 1)))
 	left.add_child(frame)
+	var overlay := Control.new()
+	overlay.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	overlay.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	frame.add_child(overlay)
 	view_container = SubViewportContainer.new()
 	view_container.stretch = true
-	view_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	view_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	frame.add_child(view_container)
+	view_container.set_anchors_preset(Control.PRESET_FULL_RECT)
+	view_container.mouse_filter = Control.MOUSE_FILTER_STOP
+	overlay.add_child(view_container)
 	viewport = SubViewport.new()
 	viewport.own_world_3d = true
 	viewport.handle_input_locally = false
@@ -513,35 +474,75 @@ func _build_left(split: Control) -> void:
 	lab_view = preload("res://lab_view.gd").new()
 	lab_view.name = "LabView"
 	viewport.add_child(lab_view)
-	# 光影画质下拉与 lab_view 的实际初始档位同步（可能被 EAI_GI 环境变量覆盖）
+	view_container.gui_input.connect(lab_view.handle_viewport_input)
 	if gi_option != null and lab_view.has_method("gi_quality"):
 		gi_option.selected = lab_view.gi_quality()
+
+	# 勋章解锁浮动通知（3D 视口左下角）
+	_toast_label = UiKit.label("", 12, Color("#ecfdf5"))
+	_toast_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_toast_label.custom_minimum_size = Vector2(260, 0)
+	_toast_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	var toast_star := UiKit.label("★", 14, UiKit.ACCENT_GREEN)
+	toast_star.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var toast_row := UiKit.hbox([toast_star, _toast_label], 8)
+	toast_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_toast_card = UiKit.tinted_panel(toast_row, UiKit.ACCENT_GREEN, 10)
+	_toast_card.anchor_left = 0.0
+	_toast_card.anchor_right = 0.0
+	_toast_card.anchor_top = 1.0
+	_toast_card.anchor_bottom = 1.0
+	_toast_card.offset_left = 14
+	_toast_card.offset_right = 340
+	_toast_card.offset_top = -78
+	_toast_card.offset_bottom = -14
+	_toast_card.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_toast_card.visible = false
+	overlay.add_child(_toast_card)
 
 
 # ------------------------------------------------------------- 右侧控制台
 func _build_right(split: Control) -> void:
+	var margin := MarginContainer.new()
+	margin.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	margin.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margin.size_flags_stretch_ratio = 1.05
+	margin.add_theme_constant_override("margin_left", 2)
+	margin.add_theme_constant_override("margin_right", 8)
+	margin.add_theme_constant_override("margin_top", 8)
+	margin.add_theme_constant_override("margin_bottom", 8)
+	split.add_child(margin)
 	var right := VBoxContainer.new()
 	right_pane = right
 	right.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	right.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	right.size_flags_stretch_ratio = 1.05
 	right.custom_minimum_size = Vector2(460, 0)
-	split.add_child(right)
+	right.add_theme_constant_override("separation", 6)
+	margin.add_child(right)
+
+	# 换行胶囊页签栏（彻底解决单行 11 页签裁切或滚动遮挡问题）
+	var nav_bar := PanelContainer.new()
+	nav_bar.add_theme_stylebox_override("panel",
+		UiKit.flat(UiKit.BG_PANEL, UiKit.BORDER, 8, 1, Vector4(8, 6, 8, 6)))
+	right.add_child(nav_bar)
+	_tab_bar_box = HFlowContainer.new()
+	_tab_bar_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_tab_bar_box.add_theme_constant_override("h_separation", 4)
+	_tab_bar_box.add_theme_constant_override("v_separation", 4)
+	nav_bar.add_child(_tab_bar_box)
+
 	tab_container = TabContainer.new()
+	tab_container.tabs_visible = false
 	tab_container.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	tab_container.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	tab_container.tab_alignment = TabBar.ALIGNMENT_LEFT
-	tab_container.tooltip_text = "11 个实验页签：点击切换，窄窗口下可滚动，切换时 120 ms 淡入"
-	var tab_bar := tab_container.get_tab_bar()
-	if tab_bar != null:
-		tab_bar.scrolling_enabled = true
-		tab_bar.clip_tabs = true
 	right.add_child(tab_container)
 	_build_tabs()
 
 
 func _build_tabs() -> void:
-	for def in TAB_DEFS:
+	_tab_buttons.clear()
+	for i in TAB_DEFS.size():
+		var def: Dictionary = TAB_DEFS[i]
 		var path := str(def["script"])
 		var node: Control
 		if ResourceLoader.exists(path):
@@ -554,31 +555,54 @@ func _build_tabs() -> void:
 		else:
 			var v := VBoxContainer.new()
 			v.add_child(UiKit.empty_state("◇", "该模块界面尚未生成",
-				"模块脚本 %s 不存在；后端功能仍可通过 REST / WebSocket 使用。" % path,
-				"下一步：先在 README 里确认该模块是否已交付"))
+				"模块脚本 %s 不存在；后端功能仍可通过 API 使用。" % path, ""))
 			node = v
 		node.name = str(def["title"]).replace(" ", "_").replace("-", "_")
 		var holder := MarginContainer.new()
 		holder.name = str(def["title"])
-		holder.add_theme_constant_override("margin_left", 6)
-		holder.add_theme_constant_override("margin_right", 6)
-		holder.add_theme_constant_override("margin_top", 6)
-		holder.add_theme_constant_override("margin_bottom", 6)
+		holder.add_theme_constant_override("margin_left", 2)
+		holder.add_theme_constant_override("margin_right", 2)
+		holder.add_theme_constant_override("margin_top", 2)
+		holder.add_theme_constant_override("margin_bottom", 2)
 		node.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		node.size_flags_vertical = Control.SIZE_EXPAND_FILL
 		holder.add_child(node)
 		tab_container.add_child(holder)
-		var idx := tab_container.get_tab_count() - 1
-		tab_container.set_tab_title(idx, "%s  %s" % [str(def.get("icon", "")),
-			str(def.get("short", def["title"]))])
-		tab_container.set_tab_tooltip(idx, "%s %s · %s" % [str(def.get("icon", "")),
-			str(def["title"]), str(def.get("desc", ""))])
-	# 页签全部就绪后再接 tab_changed，避免构建过程中触发淡入
+		var title_short := "%s %s" % [str(def.get("icon", "")), str(def.get("short", def["title"]))]
+		tab_container.set_tab_title(i, title_short)
+		var pill_btn := _flat_btn(title_short, func(): _goto_tab(i), Vector2(0, 26),
+			"%s %s · %s" % [str(def.get("icon", "")), str(def["title"]), str(def.get("desc", ""))], 12)
+		_tab_bar_box.add_child(pill_btn)
+		_tab_buttons.append(pill_btn)
+	_sync_tab_pills(tab_container.current_tab)
 	tab_container.tab_changed.connect(_on_tab_changed)
+
+
+func _sync_tab_pills(active_idx: int) -> void:
+	var pad := Vector4(9, 3, 9, 3)
+	for i in _tab_buttons.size():
+		var b := _tab_buttons[i]
+		if i == active_idx:
+			var act := UiKit.flat(Color(UiKit.ACCENT_GREEN.r, UiKit.ACCENT_GREEN.g, UiKit.ACCENT_GREEN.b, 0.16),
+				Color(UiKit.ACCENT_GREEN.r, UiKit.ACCENT_GREEN.g, UiKit.ACCENT_GREEN.b, 0.65), 6, 1, pad)
+			b.add_theme_stylebox_override("normal", act)
+			b.add_theme_stylebox_override("hover", act)
+			b.add_theme_color_override("font_color", UiKit.ACCENT_GREEN.lightened(0.42))
+			b.add_theme_color_override("font_hover_color", Color.WHITE)
+			b.add_theme_font_override("font", UiKit.bold_font())
+		else:
+			var idle := UiKit.flat(Color(1, 1, 1, 0.025), UiKit.BORDER_SOFT, 6, 1, pad)
+			b.add_theme_stylebox_override("normal", idle)
+			b.add_theme_stylebox_override("hover",
+				UiKit.flat(Color(1, 1, 1, 0.07), UiKit.BORDER_STRONG, 6, 1, pad))
+			b.add_theme_color_override("font_color", UiKit.TEXT_DIM)
+			b.add_theme_color_override("font_hover_color", UiKit.TEXT)
+			b.remove_theme_font_override("font")
 
 
 ## 页签切换：120 ms 淡入（Tween modulate），不影响任何功能逻辑。
 func _on_tab_changed(idx: int) -> void:
+	_sync_tab_pills(idx)
 	if tab_container == null:
 		return
 	for i in tab_container.get_tab_count():
@@ -653,8 +677,10 @@ func _apply_responsive_layout() -> void:
 	var compact := w < 1250.0
 	left_pane.custom_minimum_size.x = 300.0 if narrow else (400.0 if compact else 460.0)
 	right_pane.custom_minimum_size.x = 360.0 if narrow else (460.0 if compact else 520.0)
-	left_pane.size_flags_stretch_ratio = 1.0 if compact else 1.25
-	right_pane.size_flags_stretch_ratio = 1.2 if compact else 1.05
+	if left_margin != null:
+		left_margin.size_flags_stretch_ratio = 1.0 if compact else 1.25
+	if right_pane.get_parent() is MarginContainer:
+		(right_pane.get_parent() as MarginContainer).size_flags_stretch_ratio = 1.2 if compact else 1.05
 	if status_help != null:
 		status_help.visible = w >= 1080.0
 	if status_conn != null:
@@ -665,12 +691,10 @@ func _apply_responsive_layout() -> void:
 		brand_subtitle.visible = w >= 900.0
 	if scene_pill != null:
 		scene_pill.visible = w >= 820.0
-	if narrow and _flow_expanded and not _flow_auto_collapsed:
-		_flow_auto_collapsed = true
-		_toggle_flow()
-	elif not narrow and _flow_auto_collapsed:
-		_flow_auto_collapsed = false
-		_toggle_flow()
+	if flow_row != null:
+		flow_row.visible = w >= 1260.0
+	if flow_sep != null:
+		flow_sep.visible = w >= 1260.0
 
 
 # ================================================================== 构造小工具
@@ -732,6 +756,7 @@ func _flat_btn(text: String, cb: Callable, min_size: Vector2, tip_text: String,
 func _goto_tab(idx: int) -> void:
 	if tab_container != null and idx >= 0 and idx < tab_container.get_tab_count():
 		tab_container.current_tab = idx
+		_sync_tab_pills(idx)
 
 
 # ================================================================== 事件
@@ -759,7 +784,12 @@ func _refresh_display_model() -> void:
 	_display_refreshing = false
 	if not r.has("display"):
 		return
-	lab_view.build(r.get("display", {}), r.get("scene", {}))
+	AppState.model = r
+	AppState.scene = r.get("scene", {})
+	lab_view.build(r.get("display", {}), AppState.scene)
+	if header_scene != null:
+		header_scene.text = "场景 %s · %d 物体" % [str(AppState.scene.get("name", "—")),
+			int((AppState.scene.get("objects", []) as Array).size())]
 
 
 func _on_state(state: Dictionary) -> void:
@@ -873,8 +903,10 @@ func _process(delta: float) -> void:
 				_fps_low = low
 				header_fps.add_theme_color_override("font_color",
 					UiKit.WARN if low else UiKit.TEXT_MUTED)
-		if Engine.get_frames_drawn() % 300 == 0:
-			_refresh_perf()
+	_perf_poll_accum += delta
+	if _perf_poll_accum >= 5.0:
+		_perf_poll_accum = 0.0
+		_refresh_perf()
 	if status_cam != null and lab_view != null:
 		var cam_name: String = lab_view.camera_mode_name()
 		if status_cam.text != cam_name:
@@ -914,12 +946,33 @@ func _process(delta: float) -> void:
 
 func _refresh_perf() -> void:
 	var r: Dictionary = await Api.get_json("/api/perf")
-	if not bool(r.get("ok", false)):
+	var res: Dictionary = {}
+	if r.has("memory_mb") or r.has("threads") or r.has("control_hz"):
+		res = r
+	elif bool(r.get("ok", false)) and typeof(r.get("result")) == TYPE_DICTIONARY:
+		res = r.get("result", {})
+	else:
 		return
-	var res: Dictionary = r.get("result", {})
-	if perf_label != null:
+	if perf_label != null and res.has("memory_mb"):
 		perf_label.text = "后端 %.0f MB · %d 线程" % [float(res.get("memory_mb", 0.0)),
 			int(res.get("threads", 0))]
+
+
+func _on_medal_toast(entry: Dictionary) -> void:
+	if _toast_card == null or _toast_label == null:
+		return
+	var mname := str(entry.get("name", "新勋章"))
+	var desc := str(entry.get("description", ""))
+	_toast_label.text = "获得勋章：%s\n%s" % [mname, desc] if desc != "" else "获得勋章：%s" % mname
+	_toast_card.modulate = Color(1, 1, 1, 0.0)
+	_toast_card.visible = true
+	if _toast_tween != null and _toast_tween.is_valid():
+		_toast_tween.kill()
+	_toast_tween = create_tween()
+	_toast_tween.tween_property(_toast_card, "modulate:a", 1.0, 0.18)
+	_toast_tween.tween_interval(4.5)
+	_toast_tween.tween_property(_toast_card, "modulate:a", 0.0, 0.35)
+	_toast_tween.tween_callback(func(): _toast_card.visible = false)
 
 
 # ================================================================== 新手任务 / 实验流程
@@ -1066,12 +1119,6 @@ func _update_flow(steps: Array, medals: Dictionary) -> void:
 	flow_summary.text = "%d/5" % done_phases
 	flow_summary.add_theme_color_override("font_color",
 		UiKit.ACCENT_GREEN if done_phases >= 5 else UiKit.TEXT_MUTED)
-	if current >= 0:
-		flow_compact.text = "下一步：%s%s" % [active_name,
-			("（" + active_frac + "）") if active_frac != "" else ""]
-	else:
-		flow_compact.text = "5 步全部完成 · 去「勋章墙」收尾"
-	flow_compact.tooltip_text = flow_compact.text
 
 
 func _style_flow_button(b: Button, state: int) -> void:
@@ -1150,6 +1197,11 @@ func _unhandled_key_input(event: InputEvent) -> void:
 	var k := event as InputEventKey
 	if k == null or not k.pressed or k.echo:
 		return
+	if k.ctrl_pressed or k.alt_pressed or k.meta_pressed:
+		return
+	for ch in get_children():
+		if ch is Window and (ch as Window).visible:
+			return
 	if _text_input_has_focus():
 		return
 	match k.keycode:
@@ -1244,23 +1296,25 @@ func _jog_joint(index: int, delta_deg: float) -> void:
 
 
 # ================================================================== 自检
-## EAI_UI_DEBUG=1：打印页签数量、每个页签的矩形与是否被裁切（11 页回归检查用）。
+## EAI_UI_DEBUG=1：打印 11 个胶囊页签的布局与裁剪检查结果。
 func _ui_debug() -> void:
 	await get_tree().process_frame
 	await get_tree().process_frame
 	if tab_container == null:
 		return
-	var bar: TabBar = tab_container.get_tab_bar()
 	var count := tab_container.get_tab_count()
-	print("EAI_UI_DEBUG tab_count=%d size=%s bar_size=%s" % [count,
-		str(tab_container.size), str(bar.size)])
-	for i in count:
-		var rect := bar.get_tab_rect(i)
-		print("EAI_UI_DEBUG tab%d title=%s rect=%s clipped=%s" % [i,
-			tab_container.get_tab_title(i), str(rect), str(rect.end.x > bar.size.x + 0.5)])
-	var last := bar.get_tab_rect(count - 1)
-	print("EAI_UI_DEBUG last_tab_right=%.1f bar_width=%.1f fits=%s" % [
-		last.end.x, bar.size.x, str(last.end.x <= bar.size.x + 0.5)])
+	var bar_w := _tab_bar_box.size.x if _tab_bar_box != null else tab_container.size.x
+	print("EAI_UI_DEBUG tab_count=%d right_size=%s bar_width=%.1f" % [
+		count, str(tab_container.size), bar_w])
+	var any_clipped := false
+	for i in _tab_buttons.size():
+		var b := _tab_buttons[i]
+		var clipped := b.position.x + b.size.x > bar_w + 1.0
+		if clipped:
+			any_clipped = true
+		print("EAI_UI_DEBUG tab%d title=%s pos=%s size=%s clipped=%s" % [
+			i, b.text, str(b.position), str(b.size), str(clipped)])
+	print("EAI_UI_DEBUG all_tabs_fit=%s" % str(not any_clipped))
 	var first_page := tab_container.get_child(0) as Control
 	print("EAI_UI_DEBUG page0_size=%s visible=%s" % [str(first_page.size),
 		str(first_page.visible)])

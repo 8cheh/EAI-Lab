@@ -250,11 +250,24 @@ class Database:
             out.append(d)
         return out
 
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
+
     def get_run(self, run_id: int) -> dict[str, Any] | None:
-        for r in self.list_runs(limit=1000):
-            if r["id"] == run_id:
-                return r
-        return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["metrics"] = _loads(d.pop("metrics_json"))
+        d["logs"] = _loads(d.pop("log_json"), [])
+        return d
 
     # -------------------------------------------------------------- 示教
     def add_demonstration(self, name: str, task: str, file_path: str, n_frames: int,
@@ -283,6 +296,15 @@ class Database:
             out.append(d)
         return out
 
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
+
     def get_demonstration(self, demo_id: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM demonstrations WHERE id=?", (demo_id,)).fetchone()
@@ -294,13 +316,16 @@ class Database:
         return d
 
     def delete_demonstration(self, demo_id: int) -> dict[str, Any] | None:
-        demo = self.get_demonstration(demo_id)
-        if demo is None:
-            return None
         with self._lock:
+            row = self._conn.execute("SELECT * FROM demonstrations WHERE id=?", (demo_id,)).fetchone()
+            if not row:
+                return None
             self._conn.execute("DELETE FROM demonstrations WHERE id=?", (demo_id,))
             self._conn.commit()
-        return demo
+        d = dict(row)
+        d["scene"] = _loads(d.pop("scene_json"))
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
 
     # -------------------------------------------------------------- 模型
     def add_model(self, name: str, path: str, *, kind: str = "bc", meta: dict | None = None,
@@ -328,11 +353,23 @@ class Database:
             out.append(d)
         return out
 
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
+
     def get_model(self, model_id: int) -> dict[str, Any] | None:
-        for m in self.list_models(limit=1000):
-            if m["id"] == model_id:
-                return m
-        return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
 
     # ------------------------------------------------------------ 训练过程
     def start_training(self, config: dict, model_id: int | None = None) -> int:
@@ -369,11 +406,24 @@ class Database:
             out.append(d)
         return out
 
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
+
     def get_training_run(self, run_id: int) -> dict[str, Any] | None:
-        for r in self.list_training_runs(limit=1000):
-            if r["id"] == run_id:
-                return r
-        return None
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM training_runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["curve"] = _loads(d.pop("curve_json"), [])
+        d["config"] = _loads(d.pop("config_json"))
+        return d
 
     # -------------------------------------------------------------- 勋章
     def award_medal(self, key: str, name: str, note: str = "") -> bool:
@@ -422,6 +472,15 @@ class Database:
             d["metrics"] = _loads(d.pop("metrics_json"))
             out.append(d)
         return out
+
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
 
     def benchmark_success_rate(self, task: str) -> dict[str, Any]:
         with self._lock:
@@ -492,6 +551,15 @@ class Database:
             d["meta"] = _loads(d.pop("meta_json"))
             out.append(d)
         return out
+
+    def get_replay(self, replay_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM replays WHERE id=?", (replay_id,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["meta"] = _loads(d.pop("meta_json"))
+        return d
 
 
     # ------------------------------------------------------------ 课程进度

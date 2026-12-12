@@ -36,7 +36,7 @@ class SimulationEngine:
         self.renderer: RGBDRenderer | None = None
         self._render_queue: queue.Queue = queue.Queue(maxsize=8)
         self._render_thread: threading.Thread | None = None
-        self._render_lock = threading.Lock()
+        self._render_lock = threading.RLock()
         self.control_hz = control_hz
         self.state_hz = state_hz
         self.realtime = realtime
@@ -86,18 +86,20 @@ class SimulationEngine:
             if next_t < now - period * 5:   # 落后太多时重置节拍，避免追帧雪崩
                 next_t = now + period
             try:
-                self.controller.tick()
-                self.sim.step_once()
+                if not self.sim.paused:
+                    self.controller.tick()
+                    self.sim.step_once()
             except Exception as exc:  # pragma: no cover - 循环不能死
                 self.log("error", "sim", f"仿真循环异常: {exc}")
                 time.sleep(0.05)
                 continue
             self._step_counter += 1
-            for fn in list(self._tick_listeners):
-                try:
-                    fn(self._step_counter)
-                except Exception:
-                    pass
+            if not self.sim.paused:
+                for fn in list(self._tick_listeners):
+                    try:
+                        fn(self._step_counter)
+                    except Exception:
+                        pass
             if publish_every > 0 and self._step_counter % publish_every == 0:
                 self._publish()
 
@@ -147,6 +149,10 @@ class SimulationEngine:
 
     def add_event_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
         self._event_listeners.append(fn)
+
+    def remove_event_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        if fn in self._event_listeners:
+            self._event_listeners.remove(fn)
 
     # -------------------------------------------------------------- 事件
     def log(self, level: str, source: str, message: str, **extra: Any) -> None:
@@ -217,25 +223,28 @@ class SimulationEngine:
 
     def _render_loop(self) -> None:
         renderer = RGBDRenderer(self.sim.model)
-        while True:
-            job = self._render_queue.get()
-            if job is None:
-                break
-            camera, width, height, event, box = job
-            try:
-                with self.sim.lock:
-                    rgb, depth = renderer.render(self.sim.data, camera, width, height)
-                    cam_pos, cam_rot = renderer.camera_pose(self.sim.data, camera)
-                box["result"] = {
-                    "rgb": rgb, "depth": depth,
-                    "intrinsics": renderer.intrinsics_for(camera, width, height),
-                    "cam_pos": cam_pos, "cam_rot": cam_rot,
-                    "camera": camera, "width": width, "height": height,
-                }
-            except Exception as exc:  # pragma: no cover - 渲染失败要显式上报
-                box["error"] = exc
-            finally:
-                event.set()
+        try:
+            while True:
+                job = self._render_queue.get()
+                if job is None:
+                    break
+                camera, width, height, event, box = job
+                try:
+                    with self.sim.lock:
+                        rgb, depth = renderer.render(self.sim.data, camera, width, height)
+                        cam_pos, cam_rot = renderer.camera_pose(self.sim.data, camera)
+                    box["result"] = {
+                        "rgb": rgb, "depth": depth,
+                        "intrinsics": renderer.intrinsics_for(camera, width, height),
+                        "cam_pos": cam_pos, "cam_rot": cam_rot,
+                        "camera": camera, "width": width, "height": height,
+                    }
+                except Exception as exc:  # pragma: no cover - 渲染失败要显式上报
+                    box["error"] = exc
+                finally:
+                    event.set()
+        finally:
+            renderer.close()
 
     def render_rgbd(self, camera: str, width: int, height: int,
                     timeout: float = 30.0) -> dict[str, Any]:
@@ -280,14 +289,17 @@ class SimulationEngine:
         return np.isfinite(depth).any()
 
     def _stop_render_thread(self) -> None:
-        if self._render_thread is not None and self._render_thread.is_alive():
-            try:
-                self._render_queue.put_nowait(None)
-            except Exception:
-                pass
-            self._render_thread.join(timeout=3.0)
-        self._render_thread = None
-        self.renderer = None
+        with self._render_lock:
+            if self._render_thread is not None and self._render_thread.is_alive():
+                try:
+                    self._render_queue.put_nowait(None)
+                except Exception:
+                    pass
+                self._render_thread.join(timeout=3.0)
+            self._render_thread = None
+            if self.renderer is not None:
+                self.renderer.close()
+                self.renderer = None
 
     def reset(self) -> None:
         with self._lock:

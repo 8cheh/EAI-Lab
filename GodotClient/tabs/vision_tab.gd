@@ -79,20 +79,35 @@ func _build() -> void:
 	cam_box.add_child(status_label)
 	root.add_child(UiKit.panel(cam_box))
 
-	# ---- 图像
-	root.add_child(UiKit.section("RGB-D 图像"))
+	# ---- 图像（并排双栏对比：RGB 彩色 + 深度伪彩色）
+	root.add_child(UiKit.section("RGB-D 视觉成像"))
 	var img_box := VBoxContainer.new()
-	img_box.add_theme_constant_override("separation", 4)
-	img_box.add_child(UiKit.label("RGB 彩色（后端把检测框画在图上）", 12, UiKit.TEXT_DIM))
+	img_box.add_theme_constant_override("separation", 6)
+	var img_cols := HBoxContainer.new()
+	img_cols.add_theme_constant_override("separation", 8)
+	img_cols.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+
+	var rgb_col := VBoxContainer.new()
+	rgb_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	rgb_col.add_theme_constant_override("separation", 4)
+	rgb_col.add_child(UiKit.label("RGB 彩色图像（含检测框）", 12, UiKit.TEXT_DIM))
 	rgb_rect = _make_image_rect()
-	img_box.add_child(UiKit.panel(rgb_rect, 4))
-	img_box.add_child(UiKit.label("深度伪彩色（JET，近处蓝、远处红）", 12, UiKit.TEXT_DIM))
+	rgb_col.add_child(UiKit.panel(rgb_rect, 4))
+
+	var depth_col := VBoxContainer.new()
+	depth_col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	depth_col.add_theme_constant_override("separation", 4)
+	depth_col.add_child(UiKit.label("深度伪彩色（近蓝远红）", 12, UiKit.TEXT_DIM))
 	depth_rect = _make_image_rect()
-	img_box.add_child(UiKit.panel(depth_rect, 4))
-	image_info = UiKit.label("—", 12, UiKit.TEXT_DIM)
+	depth_col.add_child(UiKit.panel(depth_rect, 4))
+
+	img_cols.add_child(rgb_col)
+	img_cols.add_child(depth_col)
+	img_box.add_child(img_cols)
+	image_info = UiKit.mono("—", 12, UiKit.TEXT_DIM)
 	image_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	img_box.add_child(image_info)
-	depth_stats = UiKit.label("", 12, UiKit.TEXT_DIM)
+	depth_stats = UiKit.mono("", 12, UiKit.TEXT_DIM)
 	depth_stats.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	img_box.add_child(depth_stats)
 	root.add_child(UiKit.panel(img_box))
@@ -150,7 +165,7 @@ func _build() -> void:
 
 func _make_image_rect() -> TextureRect:
 	var rect := TextureRect.new()
-	rect.custom_minimum_size = Vector2(0, 240)
+	rect.custom_minimum_size = Vector2(0, 200)
 	rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
@@ -171,7 +186,7 @@ func _load_colors() -> void:
 				_colors.append(str(c))
 		if _colors.is_empty():
 			_colors = DEFAULT_COLORS.duplicate()
-		color_source.text = "颜色列表来自 GET /api/settings（%d 种）。" % _colors.size()
+		color_source.text = "颜色列表已从后端同步（%d 种）。" % _colors.size()
 	_fill_options()
 
 
@@ -421,6 +436,7 @@ func _servo() -> void:
 	var body := {
 		"color": color,
 		"shape": null if shape == "" else shape,
+		"camera": _camera_value(),
 		"iterations": iterations,
 		"tolerance": tolerance_mm / 1000.0,
 	}

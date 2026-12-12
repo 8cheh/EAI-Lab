@@ -113,6 +113,17 @@ class Laboratory:
             self.medals.award("first_trajectory")
 
     def shutdown(self) -> None:
+        for fn in (
+            lambda: self.flows.stop(),
+            lambda: self.script_runner.stop() if self.script_runner is not None else None,
+            lambda: self._trainer.stop() if self._trainer is not None else None,
+            lambda: self._rl.stop() if self._rl is not None else None,
+            lambda: self.recorder.cancel() if self.recorder.status().get("recording") else None,
+        ):
+            try:
+                fn()
+            except Exception:
+                pass
         self.engine.stop()
         try:
             self.db.log("info", "lab", "实验室关闭")
@@ -343,23 +354,35 @@ class Laboratory:
         return self.scene.to_dict()
 
     def set_scene(self, spec: dict[str, Any] | SceneSpec) -> dict[str, Any]:
-        try:
-            scene = spec if isinstance(spec, SceneSpec) else SceneSpec.from_dict(spec)
-        except Exception as exc:
-            raise LabError(f"场景配置无效：{exc}", code="bad_scene") from exc
-        self.engine.rebuild_scene(scene)
-        self.scene = scene
-        return self.scene.to_dict()
+        with self.lock:
+            try:
+                scene = spec if isinstance(spec, SceneSpec) else SceneSpec.from_dict(spec)
+            except Exception as exc:
+                raise LabError(f"场景配置无效：{exc}", code="bad_scene") from exc
+            self.engine.rebuild_scene(scene)
+            self.scene = scene
+            return self.scene.to_dict()
 
     def load_preset(self, name: str) -> dict[str, Any]:
+        with self.lock:
+            try:
+                scene = build_preset(name)
+            except KeyError as exc:
+                raise LabError(str(exc), code="unknown_preset") from exc
+            self.engine.rebuild_scene(scene)
+            self.scene = scene
+            self.db.log("info", "scene", f"加载场景预设 {name}")
+            return self.scene.to_dict()
+
+    @staticmethod
+    def _finite_float(val: Any, name: str) -> float:
         try:
-            scene = build_preset(name)
-        except KeyError as exc:
-            raise LabError(str(exc), code="unknown_preset") from exc
-        self.engine.rebuild_scene(scene)
-        self.scene = scene
-        self.db.log("info", "scene", f"加载场景预设 {name}")
-        return self.scene.to_dict()
+            f = float(val)
+        except (TypeError, ValueError) as exc:
+            raise LabError(f"{name} 必须是数值", code="bad_argument") from exc
+        if not math.isfinite(f):
+            raise LabError(f"{name} 不能为 NaN 或 Inf", code="bad_argument")
+        return f
 
     def add_object(self, kind: str, color: str, x: float, y: float,
                    size: float | None = None) -> dict[str, Any]:
@@ -367,36 +390,43 @@ class Laboratory:
             raise LabError(f"未知物体类型：{kind}", code="bad_object")
         if color not in COLOR_RGB:
             raise LabError(f"未知颜色：{color}（可选 {list(COLOR_RGB)}）", code="bad_object")
-        sz = size or DEFAULT_SIZE[kind]
+        fx = self._finite_float(x, "x")
+        fy = self._finite_float(y, "y")
+        sz = DEFAULT_SIZE[kind] if size is None else self._finite_float(size, "size")
+        if sz <= 0:
+            raise LabError("物体尺寸 size 必须大于 0", code="bad_object")
         hh = 0.025 if kind == "cylinder" else sz / 2.0
         obj = ObjectSpec(name=f"{color}_{kind}", kind=kind, color=color,
-                         pos=(float(x), float(y), hh), size=sz)
-        spec = self.get_scene()
-        spec["objects"].append({**obj.to_dict(), "pos": list(obj.pos)})
-        self.set_scene(spec)
-        return self.get_scene()
+                         pos=(fx, fy, hh), size=sz)
+        with self.lock:
+            spec = self.get_scene()
+            spec["objects"].append({**obj.to_dict(), "pos": list(obj.pos)})
+            return self.set_scene(spec)
 
     def remove_object(self, object_id: str) -> dict[str, Any]:
-        spec = self.get_scene()
-        before = len(spec["objects"])
-        spec["objects"] = [o for o in spec["objects"] if o.get("object_id") != object_id]
-        if len(spec["objects"]) == before:
-            raise LabError(f"未找到物体 {object_id}", code="not_found")
-        self.set_scene(spec)
-        return self.get_scene()
+        with self.lock:
+            spec = self.get_scene()
+            before = len(spec["objects"])
+            spec["objects"] = [o for o in spec["objects"] if o.get("object_id") != object_id]
+            if len(spec["objects"]) == before:
+                raise LabError(f"未找到物体 {object_id}", code="not_found")
+            return self.set_scene(spec)
 
     def move_object(self, object_id: str, pos: list[float]) -> dict[str, Any]:
-        spec = self.get_scene()
-        found = False
-        for o in spec["objects"]:
-            if o.get("object_id") == object_id:
-                o["pos"] = [float(pos[0]), float(pos[1]), float(pos[2])]
-                found = True
-                break
-        if not found:
-            raise LabError(f"未找到物体 {object_id}", code="not_found")
-        self.set_scene(spec)
-        return self.get_scene()
+        if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+            raise LabError("pos 必须是长度为 3 的坐标数组", code="bad_argument")
+        p = [self._finite_float(pos[i], f"pos[{i}]") for i in range(3)]
+        with self.lock:
+            spec = self.get_scene()
+            found = False
+            for o in spec["objects"]:
+                if o.get("object_id") == object_id:
+                    o["pos"] = p
+                    found = True
+                    break
+            if not found:
+                raise LabError(f"未找到物体 {object_id}", code="not_found")
+            return self.set_scene(spec)
 
     # --------------------------------------------------------------- 视觉
     def _detector(self):
@@ -446,8 +476,12 @@ class Laboratory:
             "intrinsics": frame["intrinsics"],
         }
         if detect and self._vision_available():
-            dets = self._detector().detect(frame["rgb"], frame["depth"], frame["intrinsics"],
-                                           frame["cam_pos"], frame["cam_rot"])
+            tcp_pos = self.engine.sim.snapshot()["tcp"]["pos"]
+            dets = self._detector().detect(
+                frame["rgb"], frame["depth"], frame["intrinsics"],
+                frame["cam_pos"], frame["cam_rot"],
+                ignore_world_points=[tcp_pos],
+            )
             result["detections"] = [d.to_dict() if hasattr(d, "to_dict") else dict(d) for d in dets]
             self.stats["detections"] += 1
             if result["detections"]:
@@ -522,6 +556,7 @@ class Laboratory:
 
         # 目标物体真实半高（用于计算夹取高度），仍用模型尺寸而非坐标
         obj = self._match_object(target)
+        before_snap = self._object_snapshot(obj.object_id) if obj else None
         half_h = 0.02
         if obj is not None:
             half_h = obj.half_height()
@@ -568,15 +603,16 @@ class Laboratory:
             raise LabError(f"视觉抓取运动失败：{exc}", code="motion_failed") from exc
 
         after = self._object_snapshot(obj.object_id) if obj else None
+        before_z = before_snap["pos"][2] if before_snap is not None else (obj.pos[2] if obj else 0.0)
         lifted = False
         if after is not None and obj is not None:
-            lifted = (after["pos"][2] - obj.pos[2]) > 0.02
+            lifted = (after["pos"][2] - before_z) > 0.02
         self._grasp_check = {
             "contact": bool(grasp.get("contact")),
             "object_ids": grasp.get("object_ids", []),
             "force_n": grasp.get("force_n", 0.0),
             "lifted": lifted,
-            "lift_m": (after["pos"][2] - obj.pos[2]) if (after and obj) else None,
+            "lift_m": (after["pos"][2] - before_z) if (after and obj) else None,
             "ts": time.time(),
         }
         if lifted:
@@ -751,6 +787,24 @@ class Laboratory:
         if self._trainer is None:
             return {"state": "idle", "epoch": 0, "epochs": 0, "curve": []}
         st = self._trainer.status()
+        run_id = getattr(self._trainer, "_run_id", 0) or 0
+        if (
+            st.get("state") in ("failed", "stopped")
+            and not st.get("model_path")
+            and run_id
+            and run_id not in self._training_finalized
+        ):
+            try:
+                self.db.finish_training(
+                    run_id,
+                    status=str(st.get("state")),
+                    curve=st.get("curve", []),
+                    train_loss=st.get("train_loss"),
+                    val_loss=st.get("val_loss"),
+                    error=st.get("message") or ("训练未产出模型" if st.get("state") == "failed" else "训练停止"),
+                )
+            finally:
+                self._training_finalized.add(run_id)
         return st
 
     def training_stop(self) -> dict[str, Any]:
@@ -967,9 +1021,13 @@ class Laboratory:
         rng = np.random.default_rng(int(time.time()) % 100000)
         target = np.array([float(rng.uniform(0.28, 0.50)), float(rng.uniform(-0.18, 0.18)),
                            float(rng.uniform(0.12, 0.26))])
-        was_paused = self.engine.sim.paused
+        if self.engine.controller.is_moving():
+            self.engine.controller.stop()
+        was_paused = bool(self.engine.sim.paused)
+        self.engine.sim.set_paused(True)
         frames: list[dict[str, Any]] = []
         max_steps = max(50, min(int(steps), 1500))
+        steps_run = 0
         success = False
         final_dist = float(np.linalg.norm(tcp0 - target))
         t_sim0 = float(self.engine.sim.snapshot()["sim_time"])
@@ -984,6 +1042,7 @@ class Laboratory:
                 grip = float(snap["gripper"]["opening_m"])
                 self.engine.controller.apply_direct(q_target, grip)
                 self.engine.sim.step_once(force=True)
+                steps_run += 1
                 snap = self.engine.sim.snapshot()
                 if i % 2 == 0:
                     frames.append({
@@ -1016,12 +1075,12 @@ class Laboratory:
                                         "final_distance_m": final_dist})
         self.db.add_benchmark("rl_play_reach", success, time.time() - t0, final_dist,
                               {"model_id": rec["id"], "target": target.tolist(),
-                               "steps": len(frames) * 2, "replay_id": (replay or {}).get("id")})
+                               "steps": steps_run, "replay_id": (replay or {}).get("id")})
         self.db.log("info", "rl",
                     f"RL 实时演示：{'成功' if success else '未达标'}，末端误差 {final_dist * 1000:.1f} mm")
         return {"model_id": rec["id"], "model": rec["name"], "task": task,
                 "success": success, "final_distance_m": final_dist,
-                "target": target.tolist(), "steps": len(frames) * 2,
+                "target": target.tolist(), "steps": steps_run,
                 "elapsed_s": time.time() - t0, "replay": replay}
 
     # ------------------------------------------------------------- 模型
@@ -1034,6 +1093,9 @@ class Laboratory:
         rec = self.db.get_model(model_id)
         if rec is None:
             raise LabError(f"模型 {model_id} 不存在", code="not_found")
+        if rec.get("kind") == "rl":
+            raise LabError("该模型为 RL 强化学习策略，请在“AI 训练 → 强化学习”中评估或演示",
+                           code="wrong_model_kind")
         from .learning.inference import PolicyRunner
         runner = PolicyRunner(rec["path"])
         self._loaded_policy = {"runner": runner, "model": rec}
@@ -1079,7 +1141,7 @@ class Laboratory:
         scene_changed = False
         try:
             for i in range(max_steps):
-                obs = _policy_obs(sim.snapshot())
+                obs = runner.build_obs(sim.snapshot(), runner.joint_names)
                 action = np.asarray(runner.act(obs), dtype=np.float64).reshape(-1)
                 if action.size < 7:
                     raise LabError(f"策略输出维度不足：{action.shape}", code="bad_model")
@@ -1161,11 +1223,11 @@ class Laboratory:
         return self.replays.list()
 
     def replay_frames(self, replay_id: int, start: int = 0, count: int = 300) -> dict[str, Any]:
-        for r in self.db.list_replays(limit=500):
-            if r["id"] == replay_id:
-                data = self.replays.read_frames(r["file_path"], start=start, count=count)
-                data["meta"] = r
-                return data
+        r = self.db.get_replay(replay_id)
+        if r is not None:
+            data = self.replays.read_frames(r["file_path"], start=start, count=count)
+            data["meta"] = r
+            return data
         raise LabError(f"回放 {replay_id} 不存在", code="not_found")
 
     # ------------------------------------------------------------- 节点

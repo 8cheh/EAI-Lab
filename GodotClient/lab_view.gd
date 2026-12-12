@@ -21,11 +21,11 @@ const PROP_DEFS: Array = [
 	# 落地金属货架：贴左墙，作为实验室储物背景
 	{"name": "LabShelf",
 		"file": "res://assets/props/steel_frame_shelves_01/steel_frame_shelves_01_1k.gltf",
-		"height_m": 1.80, "wall": "left", "z": 0.58, "yaw": 90.0, "anchor": "floor"},
-	# 工业油桶：贴左墙靠前，画面左侧前中景
+		"height_m": 1.80, "wall": "left", "z": -0.05, "yaw": 90.0, "anchor": "floor"},
+	# 工业油桶：收至左后方背景，保持前景机械臂与实验台清晰
 	{"name": "Barrel",
 		"file": "res://assets/props/Barrel_01/Barrel_01_1k.gltf",
-		"height_m": 0.88, "x": -0.80, "z": -0.55, "yaw": 24.0, "anchor": "floor"},
+		"height_m": 0.72, "x": -0.98, "z": 0.65, "yaw": 24.0, "anchor": "floor"},
 	# 小心地滑警示牌：桌后偏左贴墙，安全标识
 	{"name": "WetFloorSign",
 		"file": "res://assets/props/WetFloorSign_01/WetFloorSign_01_1k.gltf",
@@ -80,6 +80,7 @@ var orbit_target := Vector3(0.30, 0.26, 0.0)   # Godot 坐标
 var orbit_yaw: float = 2.32
 var orbit_pitch: float = 0.36
 var orbit_distance: float = 1.78
+var _top_height: float = 1.55
 var free_speed: float = 1.2
 var _dragging := false
 var _tcp_marker: MeshInstance3D
@@ -348,22 +349,22 @@ static func _color_of(color_key: String) -> Color:
 		_: return Color(0.85, 0.87, 0.90)
 
 func _setup_room() -> void:
-	# 现代化机器人实验室：浅灰墙板 + 深色踢脚线 + 窗 + 顶部灯带 + 地面安全垫
+	# 现代化深色工业风机器人实验室：深蓝灰哑光墙面 + 深色踢脚线 + 窗 + 顶部灯带 + 地面安全垫
 	var root := Node3D.new()
 	root.name = "LabRoom"
 	add_child(root)
-	var wall := _mat(Color(0.76, 0.78, 0.80), 0.0, 0.86)
-	var wall_hi := _mat(Color(0.70, 0.72, 0.75), 0.0, 0.80)
-	var trim := _mat(Color(0.36, 0.385, 0.42), 0.15, 0.55)
-	var steel := _mat(Color(0.42, 0.44, 0.47), 0.65, 0.35)
-	var rubber := _mat(Color(0.16, 0.175, 0.20), 0.0, 0.92)
-	var safety := _mat(Color(0.85, 0.68, 0.18), 0.05, 0.55)
-	var glass := _mat(Color(0.52, 0.63, 0.76), 0.45, 0.08)
+	var wall := _mat(Color(0.14, 0.17, 0.22), 0.0, 0.88)
+	var wall_hi := _mat(Color(0.10, 0.125, 0.17), 0.0, 0.84)
+	var trim := _mat(Color(0.08, 0.10, 0.13), 0.20, 0.55)
+	var steel := _mat(Color(0.32, 0.36, 0.41), 0.65, 0.35)
+	var rubber := _mat(Color(0.10, 0.115, 0.14), 0.0, 0.92)
+	var safety := _mat(Color(0.82, 0.62, 0.14), 0.05, 0.55)
+	var glass := _mat(Color(0.18, 0.28, 0.40), 0.45, 0.08)
 	glass.emission_enabled = true
-	glass.emission = Color(0.30, 0.40, 0.52)
-	glass.emission_energy_multiplier = 0.35
-	var panel_light := _mat(Color(1.0, 0.99, 0.96), 0.0, 0.4,
-		Color(1.0, 0.985, 0.95), 1.8)
+	glass.emission = Color(0.12, 0.22, 0.34)
+	glass.emission_energy_multiplier = 0.28
+	var panel_light := _mat(Color(0.95, 0.97, 1.0), 0.0, 0.4,
+		Color(0.92, 0.96, 1.0), 1.1)
 
 	# 墙面
 	_add_box(root, Vector3(5.4, 2.9, 0.08), Vector3(0.35, 0.70, 1.16), wall)
@@ -371,13 +372,13 @@ func _setup_room() -> void:
 	# 踢脚线
 	_add_box(root, Vector3(5.4, 0.16, 0.05), Vector3(0.35, -0.66, 1.10), trim)
 	_add_box(root, Vector3(0.05, 0.16, 3.6), Vector3(-1.22, -0.66, 0.0), trim)
-	# 墙板竖缝 + 横向装饰线
+	# 墙板竖缝 + 翡翠绿横向装饰灯带
 	for i in 6:
 		var x := -1.1 + 0.9 * i
 		_add_box(root, Vector3(0.012, 2.55, 0.012), Vector3(x, 0.70, 1.112), wall_hi)
 	_add_box(root, Vector3(3.9, 0.025, 0.012), Vector3(0.55, 1.05, 1.108),
-		_mat(Color(0.16, 0.55, 0.45), 0.2, 0.35, Color(0.10, 0.55, 0.42), 0.5))
-	# 窗（深色窗框 + 淡蓝玻璃 + 竖向中梃）
+		_mat(Color(0.06, 0.72, 0.50), 0.2, 0.35, Color(0.06, 0.72, 0.50), 0.8))
+	# 窗（深色窗框 + 蓝灰玻璃 + 竖向中梃）
 	_add_box(root, Vector3(1.26, 1.06, 0.03), Vector3(1.18, 0.62, 1.10), trim)
 	_add_box(root, Vector3(1.16, 0.96, 0.02), Vector3(1.18, 0.62, 1.085), glass)
 	_add_box(root, Vector3(0.035, 0.96, 0.035), Vector3(1.18, 0.62, 1.082), trim)
@@ -388,8 +389,8 @@ func _setup_room() -> void:
 		_add_box(root, Vector3(1.62, 0.03, 0.48), Vector3(0.35, 1.935, float(z)), steel)
 		var lamp := OmniLight3D.new()
 		lamp.position = Vector3(0.35, 1.74, float(z))
-		lamp.light_energy = 1.05
-		lamp.light_color = Color(1.0, 0.98, 0.94)
+		lamp.light_energy = 0.55
+		lamp.light_color = Color(0.96, 0.98, 1.0)
 		lamp.omni_range = 4.2
 		lamp.shadow_enabled = false
 		root.add_child(lamp)
@@ -399,29 +400,30 @@ func _setup_room() -> void:
 		_add_box(root, Vector3(1.28, 0.004, 0.04), Vector3(0.30, -0.732, z), safety)
 	for x in [-0.345, 0.945]:
 		_add_box(root, Vector3(0.04, 0.004, 1.08), Vector3(x, -0.732, 0.0), safety)
-	# 墙面信息屏：深色屏 + 青色实验室标题
-	var screen := _mat(Color(0.055, 0.065, 0.085), 0.25, 0.22)
-	_add_box(root, Vector3(1.12, 0.66, 0.04), Vector3(-0.55, 0.90, 1.10), screen)
-	var glow_screen := _mat(Color(0.10, 0.42, 0.34), 0.1, 0.4,
-		Color(0.08, 0.42, 0.32), 0.7)
-	_add_box(root, Vector3(1.04, 0.58, 0.012), Vector3(-0.55, 0.90, 1.077), glow_screen)
+	# 墙面信息屏：黑曜石外框 + 深青玻璃屏 + 清晰高对比标题
+	var screen := _mat(Color(0.04, 0.05, 0.07), 0.35, 0.22)
+	_add_box(root, Vector3(1.18, 0.68, 0.04), Vector3(-0.55, 0.90, 1.10), screen)
+	var glow_screen := _mat(Color(0.04, 0.11, 0.12), 0.12, 0.25,
+		Color(0.04, 0.16, 0.14), 0.55)
+	_add_box(root, Vector3(1.10, 0.60, 0.012), Vector3(-0.55, 0.90, 1.077), glow_screen)
 	var t1 := Label3D.new()
 	t1.text = "EAI LAB · 具身智能实验室"
-	t1.font_size = 40
+	t1.font_size = 46
 	t1.pixel_size = 0.0011
-	t1.modulate = Color(0.85, 1.0, 0.94)
+	t1.modulate = Color(0.92, 0.98, 0.96)
 	t1.outline_size = 0
 	t1.billboard = BaseMaterial3D.BILLBOARD_DISABLED
 	t1.rotation_degrees = Vector3(0, 180, 0)
 	t1.position = Vector3(-0.55, 0.97, 1.070)
 	root.add_child(t1)
 	var t2 := Label3D.new()
-	t2.text = "Six-DOF Manipulation · RGB-D Perception · Behavior Cloning"
-	t2.font_size = 15
+	t2.text = "6-DOF Arm  ·  RGB-D Vision  ·  Imitation & RL"
+	t2.font_size = 22
 	t2.pixel_size = 0.0011
-	t2.modulate = Color(0.60, 0.85, 0.78)
+	t2.modulate = Color(0.55, 0.88, 0.76)
+	t2.outline_size = 0
 	t2.rotation_degrees = Vector3(0, 180, 0)
-	t2.position = Vector3(-0.55, 0.80, 1.070)
+	t2.position = Vector3(-0.55, 0.81, 1.070)
 	root.add_child(t2)
 	# 右侧设备机柜（金属柜体 + 门缝 + 状态灯）
 	var cab := _mat(Color(0.20, 0.22, 0.25), 0.45, 0.42)
@@ -448,15 +450,15 @@ func _load_hdri() -> Texture2D:
 	return res as Texture2D
 
 
-## HDRI 不可用时的程序化保底天空（与原有效果一致）
+## HDRI 不可用时的程序化保底天空（与深色工作室色调一致）
 func _make_procedural_sky() -> Sky:
 	var sky := Sky.new()
 	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.86, 0.89, 0.93)
-	sky_mat.sky_horizon_color = Color(0.94, 0.95, 0.97)
-	sky_mat.sky_curve = 0.12
-	sky_mat.ground_bottom_color = Color(0.46, 0.48, 0.51)
-	sky_mat.ground_horizon_color = Color(0.80, 0.82, 0.85)
+	sky_mat.sky_top_color = Color(0.14, 0.17, 0.22)
+	sky_mat.sky_horizon_color = Color(0.22, 0.26, 0.32)
+	sky_mat.sky_curve = 0.15
+	sky_mat.ground_bottom_color = Color(0.07, 0.08, 0.11)
+	sky_mat.ground_horizon_color = Color(0.14, 0.16, 0.20)
 	sky_mat.sun_angle_max = 45.0
 	sky.sky_material = sky_mat
 	return sky
@@ -600,6 +602,8 @@ func build(display: Dictionary, scene: Dictionary) -> void:
 	_build_table_frame(scene)
 	_build_labels(scene)
 	_rebuild_contact_shadows(scene)
+	if cam_mode == "wrist" and wrist_cam != null and is_instance_valid(wrist_cam):
+		wrist_cam.current = true
 	if _tcp_marker == null:
 		_tcp_marker = MeshInstance3D.new()
 		var sm := SphereMesh.new()
@@ -660,16 +664,16 @@ func _make_geom(g: Dictionary) -> MeshInstance3D:
 	mat.metallic = 0.05
 	var mat_name := str(g.get("material", ""))
 	if mat_name == "mat_arm":
-		# 铝合金外壳：高金属度 + 清漆，灯光下有清晰的高光与边缘反射
-		mat.albedo_color = Color(0.80, 0.82, 0.85)
-		mat.metallic = 0.72
-		mat.roughness = 0.28
+		# 铝合金外壳：高金属度 + 清漆，深色背景下立体感明显
+		mat.albedo_color = Color(0.84, 0.87, 0.91)
+		mat.metallic = 0.78
+		mat.roughness = 0.22
 		mat.clearcoat_enabled = true
-		mat.clearcoat = 0.40
-		mat.clearcoat_roughness = 0.18
+		mat.clearcoat = 0.45
+		mat.clearcoat_roughness = 0.16
 	elif mat_name == "mat_arm_dark":
 		# 深色关节/底座：石墨色金属
-		mat.albedo_color = Color(0.13, 0.14, 0.16)
+		mat.albedo_color = Color(0.11, 0.13, 0.16)
 		mat.metallic = 0.55
 		mat.roughness = 0.34
 	elif mat_name == "mat_finger":
@@ -677,11 +681,11 @@ func _make_geom(g: Dictionary) -> MeshInstance3D:
 		mat.metallic = 0.15
 		mat.roughness = 0.68
 	elif mat_name == "mat_table":
-		mat.albedo_color = Color(0.47, 0.50, 0.55)
-		mat.metallic = 0.35
-		mat.roughness = 0.40
+		mat.albedo_color = Color(0.22, 0.26, 0.32)
+		mat.metallic = 0.45
+		mat.roughness = 0.34
 		mat.clearcoat_enabled = true
-		mat.clearcoat = 0.20
+		mat.clearcoat = 0.25
 	elif mat_name.begins_with("mat_"):
 		# 实验物体：彩色塑料，带清漆高光
 		mat.metallic = 0.05
@@ -838,7 +842,7 @@ func set_camera_mode(mode: String) -> void:
 		_:
 			camera.current = true
 			if mode == "top":
-				camera.position = Vector3(0.34, 1.55, 0.0)
+				camera.position = Vector3(0.34, _top_height, 0.0)
 				camera.look_at(Vector3(0.34, 0.0, 0.02), Vector3(0, 0, -1))
 			elif mode == "free":
 				camera.position = Vector3(1.1, 0.9, 1.2)
@@ -882,14 +886,14 @@ func _setup_environment() -> void:
 				_hdri_tex.get_width(), _hdri_tex.get_height()])
 		else:
 			print("HDRI unavailable -> procedural sky fallback")
-	env.background_energy_multiplier = 0.78
+	env.background_energy_multiplier = 0.42
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	env.ambient_light_sky_contribution = 0.70
-	env.ambient_light_energy = 0.30
+	env.ambient_light_energy = 0.22
 	# 反射源明确设为天空（HDRI），金属/清漆件才有真实环境反射
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 0.76
+	env.tonemap_exposure = 0.86
 	env.tonemap_white = 1.18
 	# Forward+ 才有的画质项：环境光遮蔽让缝隙/物体底部有接触阴影，glow 让高光更自然
 	env.ssao_enabled = true
@@ -909,11 +913,11 @@ func _setup_environment() -> void:
 	env.ssr_fade_in = 0.10
 	env.ssr_fade_out = 2.0
 	env.ssr_depth_tolerance = 0.4
-	# 极淡的深度雾：拉开墙面与前景的层次，避免"白墙一片"
+	# 深色深度雾：拉开深灰工作室墙面与前景机械臂的层次
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.68, 0.72, 0.78)
+	env.fog_light_color = Color(0.08, 0.11, 0.15)
 	env.fog_light_energy = 0.9
-	env.fog_density = 0.014
+	env.fog_density = 0.012
 	env.fog_sky_affect = 0.22
 	env.adjustment_enabled = true
 	env.adjustment_brightness = 0.98
@@ -977,7 +981,7 @@ func _setup_lights() -> void:
 	var sun := DirectionalLight3D.new()
 	sun.name = "KeyLight"
 	sun.rotation_degrees = Vector3(-64, -34, 0)
-	sun.light_energy = 1.02
+	sun.light_energy = 1.25
 	sun.light_color = Color(1.0, 0.965, 0.92)
 	sun.shadow_enabled = true
 	# 场景只有 ~2 m：bias 调小避免阴影"脱离"物体（peter-panning），
@@ -1002,12 +1006,12 @@ func _setup_lights() -> void:
 	fill.light_color = Color(0.86, 0.90, 1.0)
 	fill.shadow_enabled = false
 	add_child(fill)
-	# 轮廓光：从后上方勾边，让金属边缘和桌面有层次
+	# 轮廓光：冷白从后上方勾边，让深色工作室里金属轮廓清晰分明
 	var rim := DirectionalLight3D.new()
 	rim.name = "RimLight"
 	rim.rotation_degrees = Vector3(-70, 210, 0)
-	rim.light_energy = 0.42
-	rim.light_color = Color(0.96, 0.98, 1.0)
+	rim.light_energy = 0.65
+	rim.light_color = Color(0.75, 0.88, 1.0)
 	rim.shadow_enabled = false
 	add_child(rim)
 	# 桌面反射补光（从下方微光，减少桌面下的死黑）
@@ -1051,7 +1055,8 @@ func _setup_camera() -> void:
 
 func _setup_wrist_camera(parent: Node3D) -> void:
 	if wrist_cam != null and is_instance_valid(wrist_cam):
-		wrist_cam.get_parent().remove_child(wrist_cam)
+		wrist_cam.queue_free()
+		wrist_cam = null
 	wrist_cam = Camera3D.new()
 	wrist_cam.name = "WristCamera"
 	wrist_cam.fov = 52.0
@@ -1083,8 +1088,8 @@ func _floor_shader() -> Shader:
 		var sh := Shader.new()
 		sh.code = """
 shader_type spatial;
-uniform vec3 base_color : source_color = vec3(0.58, 0.60, 0.63);
-uniform vec3 line_color : source_color = vec3(0.47, 0.49, 0.53);
+uniform vec3 base_color : source_color = vec3(0.11, 0.13, 0.17);
+uniform vec3 line_color : source_color = vec3(0.19, 0.24, 0.31);
 uniform float fine = 0.25;
 uniform float coarse = 1.0;
 varying vec3 wpos;
@@ -1103,8 +1108,8 @@ void fragment() {
     // 轻微径向压暗：把视线收拢到工作台，避免整块地面亮度一致显得平。
     col *= 1.0 - 0.18 * smoothstep(1.2, 4.2, dist);
     ALBEDO = col;
-    ROUGHNESS = 0.42;
-    METALLIC = 0.02;
+    ROUGHNESS = 0.34;
+    METALLIC = 0.08;
 }
 """
 		_floor_shader_res = sh
@@ -1161,31 +1166,49 @@ func _process(delta: float) -> void:
 		_status_ring_mat.emission_energy_multiplier = 2.6 + 0.5 * sin(_ring_phase)
 	if cam_mode == "free":
 		var v := Vector3.ZERO
-		if Input.is_key_pressed(KEY_W): v.y += 1
-		if Input.is_key_pressed(KEY_S): v.y -= 1
+		if Input.is_key_pressed(KEY_W): v.z -= 1
+		if Input.is_key_pressed(KEY_S): v.z += 1
 		if Input.is_key_pressed(KEY_A): v.x -= 1
 		if Input.is_key_pressed(KEY_D): v.x += 1
+		if Input.is_key_pressed(KEY_E): v.y += 1
+		if Input.is_key_pressed(KEY_Q): v.y -= 1
 		# 只有真的按下移动键才查焦点：原来每帧做两次 focus_owner 查询，
 		# 而绝大多数帧没有任何移动键按下。
 		if v != Vector3.ZERO and not _text_input_focused():
-			camera.position += camera.global_transform.basis * v * free_speed * delta
+			camera.position += camera.global_transform.basis * v.normalized() * free_speed * delta
 	elif cam_mode == "orbit":
 		_update_orbit_camera()
 
-func _unhandled_input(event: InputEvent) -> void:
+func _input(event: InputEvent) -> void:
+	# 右键在 3D 视口外松开时也要结束拖拽，避免光标悬滞
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_RIGHT and not mb.pressed:
+			_dragging = false
+
+## 仅由 main.gd 左侧 3D 视口容器转发调用，确保右侧滑块/表格滚轮不误触相机。
+func handle_viewport_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_RIGHT:
 			_dragging = mb.pressed
 		elif mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
-			orbit_distance = maxf(0.4, orbit_distance * 0.9)
+			if cam_mode == "top" and camera != null:
+				_top_height = maxf(0.65, _top_height * 0.9)
+				camera.position.y = _top_height
+			elif cam_mode == "orbit":
+				orbit_distance = maxf(0.4, orbit_distance * 0.9)
 		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
-			orbit_distance = minf(4.0, orbit_distance * 1.1)
+			if cam_mode == "top" and camera != null:
+				_top_height = minf(2.6, _top_height * 1.1)
+				camera.position.y = _top_height
+			elif cam_mode == "orbit":
+				orbit_distance = minf(4.0, orbit_distance * 1.1)
 	elif event is InputEventMouseMotion and _dragging:
 		var mm := event as InputEventMouseMotion
 		if cam_mode == "free":
 			camera.rotate_y(-mm.relative.x * 0.006)
 			camera.rotate_object_local(Vector3.RIGHT, -mm.relative.y * 0.006)
-		else:
+		elif cam_mode == "orbit":
 			orbit_yaw -= mm.relative.x * 0.006
 			orbit_pitch = clamp(orbit_pitch + mm.relative.y * 0.005, 0.05, 1.45)

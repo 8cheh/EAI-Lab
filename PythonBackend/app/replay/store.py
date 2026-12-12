@@ -29,6 +29,10 @@ class ReplayStore:
         with self._lock:
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
             path = self.base_dir / f"replay_{stamp}_{len(frames)}f.jsonl.gz"
+            idx = 0
+            while path.exists():
+                idx += 1
+                path = self.base_dir / f"replay_{stamp}_{len(frames)}f_{idx}.jsonl.gz"
             with gzip.open(path, "wt", encoding="utf-8") as f:
                 f.write(json.dumps({"type": "header", "name": name,
                                     "created_at": time.time(),
@@ -42,6 +46,8 @@ class ReplayStore:
         return {"id": rid, "path": str(path), "n_frames": len(frames)}
 
     def read_frames(self, path: str | Path, start: int = 0, count: int = 300) -> dict[str, Any]:
+        start = max(0, int(start))
+        count = max(1, min(int(count), 5000))
         p = Path(path)
         if not p.exists():
             raise FileNotFoundError(f"回放文件不存在: {p}")
@@ -77,6 +83,12 @@ class ReplayStore:
         n = 0
         with gzip.open(p, "rt", encoding="utf-8") as f:
             for line in f:
-                if '"type": "frame"' in line or '"type":"frame"' in line:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("type") not in ("header", "footer"):
                     n += 1
         return n

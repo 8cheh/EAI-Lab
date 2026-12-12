@@ -13,23 +13,23 @@ extends RefCounted
 
 # ================================================================== 调色板
 # 以下常量被 11 个标签页 + ui/scene_editor.gd + ui/chart.gd + main.gd 直接引用，名称不可改。
-const BG_DARK := Color("#0f141b")       # 窗口 / 页面底色
-const BG_PANEL := Color("#171e27")      # 面板面（部分页面直接引用）
-const BG_CARD := Color("#141b24")       # 卡片面（PanelContainer / Panel）
-const BG_INPUT := Color("#121924")      # 输入框底
-const BG_INPUT_ALT := Color("#182230")  # 输入框右侧加减按钮底
+const BG_DARK := Color("#0a0e14")       # 窗口 / 页面底色
+const BG_PANEL := Color("#111722")      # 面板面（部分页面直接引用）
+const BG_CARD := Color("#131b26")       # 卡片面（PanelContainer / Panel）
+const BG_INPUT := Color("#0c111a")      # 输入框底
+const BG_INPUT_ALT := Color("#172130")  # 输入框右侧加减按钮底
 
-const BORDER := Color("#263140")        # 标准描边
-const BORDER_SOFT := Color("#232f3d")   # 卡片描边
-const BORDER_STRONG := Color("#2c3a4b") # 控件描边
+const BORDER := Color("#212f42")        # 标准描边
+const BORDER_SOFT := Color("#1b2738")   # 卡片描边
+const BORDER_STRONG := Color("#2e4057") # 控件描边
 
-const ACCENT := Color("#4c8dff")        # 次色蓝：辅助强调 / 普通操作
-const ACCENT_GREEN := Color("#27c08a")  # 主色青绿：主按钮 / 选中 / 成功
-const TEXT := Color("#e6ebf2")          # 正文
-const TEXT_DIM := Color("#8b98a8")      # 次要文字
-const TEXT_MUTED := Color("#637184")    # 禁用 / 极弱文字
-const WARN := Color("#f2b544")
-const ERROR := Color("#ff5c6b")
+const ACCENT := Color("#3b82f6")        # 次色蓝：辅助强调 / 普通操作
+const ACCENT_GREEN := Color("#10b981")  # 主色青绿：主按钮 / 选中 / 成功
+const TEXT := Color("#eef3f9")          # 正文
+const TEXT_DIM := Color("#8b9db4")      # 次要文字
+const TEXT_MUTED := Color("#5c6d82")    # 禁用 / 极弱文字
+const WARN := Color("#f59e0b")
+const ERROR := Color("#f43f5e")
 
 # 兼容别名：外部代码以 BG / PANEL 引用底色与面板色。
 const BG := BG_DARK
@@ -50,9 +50,9 @@ const SWATCHES: Dictionary[String, Color] = {
 # ================================================================== 尺寸
 const FONT_SIZE_BASE := 14            # 默认正文字号
 const FONT_SIZE_UI := 13              # 按钮 / 输入框 / 页签
-const RADIUS_BTN := 6                 # 按钮圆角
+const RADIUS_BTN := 7                 # 按钮圆角
 const RADIUS_FIELD := 5               # 输入框圆角
-const RADIUS_CARD := 8                # 卡片圆角
+const RADIUS_CARD := 10               # 卡片圆角
 const BTN_HEIGHT := 30                # 按钮最小高度
 const COLOR_AUTO := Color(0, 0, 0, 0) # button() 的「自动/中性」哨兵色
 
@@ -102,11 +102,9 @@ static func make_theme() -> Theme:
 	return t
 
 
-static func _build_label(t: Theme, _font: Font) -> void:
-	# 数值统一等宽：等宽字体族里同时挂了「微软雅黑」作为中文回退，
-	# 因此数字/拉丁字母用等宽字形对齐，中文仍是系统黑体，11 个页面的
-	# 关节角、坐标、FPS 等读数无需逐处改代码就自动对齐。
-	t.set_font("font", "Label", _mono_font())
+static func _build_label(t: Theme, font: Font) -> void:
+	# 正文默认使用无衬线 UI 字体，仅读数/坐标/代码显式使用等宽字体。
+	t.set_font("font", "Label", font)
 	t.set_font_size("font_size", "Label", FONT_SIZE_BASE)
 	t.set_color("font_color", "Label", TEXT)
 	t.set_constant("line_spacing", "Label", 2)
@@ -556,14 +554,11 @@ static func _focus_field_style(bg: Color, radius: int, pad: Vector4) -> StyleBox
 
 ## 卡片样式：圆角 8、1px 描边、内边距、轻微投影。
 static func _card_style(padding: int) -> StyleBoxFlat:
-	var sb := _style(BG_CARD, BORDER_SOFT.lightened(0.16), RADIUS_CARD, 1,
+	var sb := _style(BG_CARD, BORDER, RADIUS_CARD, 1,
 		Vector4(padding, padding, padding, padding))
-	# 顶部亮边 + 底部柔和投影，形成「光从上方来」的轻微浮起感。
-	sb.border_width_top = 1
-	sb.border_width_bottom = 1
-	sb.shadow_color = Color(0, 0, 0, 0.46)
-	sb.shadow_size = 6
-	sb.shadow_offset = Vector2(0, 2)
+	sb.shadow_color = Color(0, 0, 0, 0.42)
+	sb.shadow_size = 8
+	sb.shadow_offset = Vector2(0, 3)
 	return sb
 
 
@@ -732,13 +727,17 @@ static func section(text: String) -> PanelContainer:
 	var head := HBoxContainer.new()
 	head.add_theme_constant_override("separation", 8)
 	head.custom_minimum_size = Vector2(0, 20)
-	var bar := ColorRect.new()
-	bar.color = ACCENT_GREEN
-	bar.custom_minimum_size = Vector2(3, 15)
+	var bar := Panel.new()
+	var bar_sb := StyleBoxFlat.new()
+	bar_sb.bg_color = ACCENT_GREEN
+	bar_sb.set_corner_radius_all(2)
+	bar.add_theme_stylebox_override("panel", bar_sb)
+	bar.custom_minimum_size = Vector2(3, 14)
 	bar.size_flags_vertical = Control.SIZE_SHRINK_CENTER
 	bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	head.add_child(bar)
-	var t := label(text, FONT_SIZE_BASE, TEXT)
+	var t := label(text, 13, TEXT)
+	t.add_theme_font_override("font", bold_font())
 	t.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	head.add_child(t)
 	v.add_child(head)
@@ -965,3 +964,62 @@ static func notice(parent: Node, title: String, text: String,
 	dlg.popup_centered()
 	dlg.confirmed.connect(dlg.queue_free)
 	dlg.canceled.connect(dlg.queue_free)
+
+
+## 实心高亮主按钮（用于关键提交动作）。
+static func primary_button(text: String, cb: Callable, color: Color = ACCENT_GREEN) -> Button:
+	var b := Button.new()
+	b.text = text
+	b.theme = make_theme()
+	b.custom_minimum_size = Vector2(0, BTN_HEIGHT)
+	b.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+	b.add_theme_font_override("font", bold_font())
+	b.add_theme_font_size_override("font_size", FONT_SIZE_UI)
+	var pad := Vector4(14, 5, 14, 5)
+	var n := _style(color.darkened(0.08), color.lightened(0.15), RADIUS_BTN, 1, pad)
+	n.shadow_color = _alpha(color, 0.30)
+	n.shadow_size = 6
+	n.shadow_offset = Vector2(0, 2)
+	b.add_theme_stylebox_override("normal", n)
+	b.add_theme_stylebox_override("hover", _style(color, color.lightened(0.28), RADIUS_BTN, 1, pad))
+	b.add_theme_stylebox_override("pressed", _style(color.darkened(0.18), color, RADIUS_BTN, 1, pad))
+	b.add_theme_stylebox_override("disabled",
+		_style(_BTN_DISABLED_BG, _BTN_DISABLED_BORDER, RADIUS_BTN, 1, pad))
+	b.add_theme_stylebox_override("focus", _focus_style(color, RADIUS_BTN))
+	b.add_theme_color_override("font_color", Color("#ffffff"))
+	b.add_theme_color_override("font_hover_color", Color("#ffffff"))
+	b.add_theme_color_override("font_pressed_color", Color("#ffffff"))
+	b.add_theme_color_override("font_focus_color", Color("#ffffff"))
+	b.add_theme_color_override("font_disabled_color", TEXT_MUTED)
+	b.pressed.connect(cb)
+	return b
+
+
+## 小型彩色状态徽章。
+static func badge(text: String, color: Color = ACCENT) -> PanelContainer:
+	var p := PanelContainer.new()
+	p.theme = make_theme()
+	p.add_theme_stylebox_override("panel",
+		_style(_alpha(color, 0.14), _alpha(color, 0.45), 99, 1, Vector4(7, 1, 7, 1)))
+	p.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	var l := label(text, 11, color.lightened(0.32))
+	p.add_child(l)
+	return p
+
+
+## 键值状态卡片（标题 + 等宽数值）。
+static func kv_card(title_text: String, init_val: String = "—", accent: Color = ACCENT_GREEN) -> Dictionary:
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", 3)
+	var head := HBoxContainer.new()
+	head.add_theme_constant_override("separation", 6)
+	head.add_child(dot(accent, 6))
+	var k := label(title_text, 11, TEXT_DIM)
+	head.add_child(k)
+	v.add_child(head)
+	var val := mono(init_val, 12, TEXT)
+	val.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	v.add_child(val)
+	var p := panel(v, 8)
+	p.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return {"panel": p, "value": val}

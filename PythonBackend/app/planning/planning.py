@@ -90,6 +90,9 @@ def plan_joint(
     dq = q1 - q0
 
     if duration is None:
+        if not math.isfinite(speed_scale) or speed_scale <= 0:
+            raise PlanningError("speed_scale 必须大于 0", code="invalid_speed",
+                                detail={"speed_scale": speed_scale})
         duration = 0.35
         for i, name in enumerate(JOINT_NAMES):
             if abs(dq[i]) < 1e-9:
@@ -109,10 +112,11 @@ def plan_joint(
     waypoints[-1] = q1
 
     warnings: list[str] = []
-    peak_v = float(np.max(np.abs(np.diff(waypoints, axis=0))) / max(float(ts[1] - ts[0]), 1e-9))
+    dt = max(float(ts[1] - ts[0]), 1e-9)
+    peak_vs = np.max(np.abs(np.diff(waypoints, axis=0)), axis=0) / dt
     for i, name in enumerate(JOINT_NAMES):
-        if peak_v > JOINT_VEL_LIMIT[name] * 1.6:
-            warnings.append(f"{name} 峰值速度超出限制（{peak_v:.2f} rad/s）")
+        if float(peak_vs[i]) > JOINT_VEL_LIMIT[name] * 1.6:
+            warnings.append(f"{name} 峰值速度超出限制（{float(peak_vs[i]):.2f} rad/s）")
             break
     return Trajectory("joint", label, ts, waypoints, duration, warnings=warnings,
                       meta={"q_from": q0.tolist(), "q_to": q1.tolist()})

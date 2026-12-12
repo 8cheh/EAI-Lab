@@ -55,8 +55,7 @@ func _build() -> void:
 		UiKit.button("刷新全部", refresh_all, UiKit.ACCENT_GREEN),
 	]))
 	top.add_child(UiKit.dim(
-		"数据接口：/api/experiments · /api/runs · /api/demos · /api/models · " +
-		"/api/training/runs · /api/benchmarks。表格内容为后端返回的原始记录，缺失字段显示「—」。"))
+		"所有数据均实时来自后端本地数据库，记录每次实验、示教、模型训练与评测结果，缺失字段以「—」展示。"))
 	root.add_child(UiKit.panel(top))
 
 	tabs = TabContainer.new()
@@ -198,7 +197,7 @@ func _build_course_page() -> void:
 	course_progress.add_theme_color_override("font_color", UiKit.TEXT)
 	row.add_child(course_progress)
 	extra.add_child(row)
-	course_status = UiKit.label("课程来自后端 /api/courses（16 课 · 4 个阶段），每课可单独「检查完成情况」。",
+	course_status = UiKit.label("系统内建 16 节实操课程（4 个阶段），每课可随时检查当前完成度。",
 		11, UiKit.TEXT_DIM)
 	course_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	extra.add_child(course_status)

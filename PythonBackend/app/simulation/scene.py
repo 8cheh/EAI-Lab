@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import random
 import uuid
 from dataclasses import dataclass, field, asdict
@@ -126,23 +127,50 @@ class SceneSpec:
 
     @staticmethod
     def from_dict(d: dict[str, Any]) -> "SceneSpec":
-        objs = [
-            ObjectSpec(
-                name=o["name"],
-                kind=o["kind"],
-                color=o["color"],
-                pos=tuple(o["pos"]),
-                size=float(o.get("size", DEFAULT_SIZE.get(o["kind"], 0.04))),
-                object_id=o.get("object_id") or uuid.uuid4().hex[:10],
-                mass_kg=float(o.get("mass_kg", 0.06)),
+        objs: list[ObjectSpec] = []
+        for o in d.get("objects", []):
+            kind = o["kind"]
+            if kind not in DEFAULT_SIZE:
+                raise ValueError(f"未知物体类型: {kind}")
+            color = o["color"]
+            if color not in COLOR_RGB:
+                raise ValueError(f"未知物体颜色: {color}")
+            raw_pos = list(o["pos"])
+            if len(raw_pos) != 3:
+                raise ValueError(f"物体坐标必须有 3 个分量: {raw_pos}")
+            pos = tuple(float(v) for v in raw_pos)
+            if not all(math.isfinite(v) for v in pos):
+                raise ValueError(f"物体坐标存在非有限值: {raw_pos}")
+            size = float(o.get("size", DEFAULT_SIZE[kind]))
+            if not math.isfinite(size) or size <= 0:
+                raise ValueError(f"物体尺寸必须为正数: {size}")
+            mass_kg = float(o.get("mass_kg", 0.06))
+            if not math.isfinite(mass_kg) or mass_kg <= 0:
+                raise ValueError(f"物体质量必须为正数: {mass_kg}")
+            objs.append(
+                ObjectSpec(
+                    name=str(o["name"]),
+                    kind=kind,
+                    color=color,
+                    pos=(pos[0], pos[1], pos[2]),
+                    size=size,
+                    object_id=o.get("object_id") or uuid.uuid4().hex[:10],
+                    mass_kg=mass_kg,
+                )
             )
-            for o in d.get("objects", [])
-        ]
-        zones = [
-            ZoneSpec(name=z["name"], pos=tuple(z["pos"]), radius=float(z.get("radius", 0.06)))
-            for z in d.get("zones", [])
-        ]
-        return SceneSpec(name=d.get("name", "custom"), objects=objs, zones=zones, seed=d.get("seed"))
+        zones: list[ZoneSpec] = []
+        for z in d.get("zones", []):
+            raw_pos = list(z["pos"])
+            if len(raw_pos) != 3:
+                raise ValueError(f"区域坐标必须有 3 个分量: {raw_pos}")
+            pos = tuple(float(v) for v in raw_pos)
+            if not all(math.isfinite(v) for v in pos):
+                raise ValueError(f"区域坐标存在非有限值: {raw_pos}")
+            radius = float(z.get("radius", 0.06))
+            if not math.isfinite(radius) or radius <= 0:
+                raise ValueError(f"区域半径必须为正数: {radius}")
+            zones.append(ZoneSpec(name=str(z["name"]), pos=(pos[0], pos[1], pos[2]), radius=radius))
+        return SceneSpec(name=str(d.get("name", "custom")), objects=objs, zones=zones, seed=d.get("seed"))
 
 
 def _mk(kind: ObjectKind, color: str, x: float, y: float, size: float | None = None) -> ObjectSpec:

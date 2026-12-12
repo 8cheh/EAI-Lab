@@ -48,6 +48,14 @@ const CMD_TIMEOUT_S := 15.0
 
 func _ready() -> void:
 	process_priority = -100
+	var env_host := OS.get_environment("EAI_HOST").strip_edges()
+	if env_host != "":
+		host = env_host
+	var env_port := OS.get_environment("EAI_PORT").strip_edges()
+	if env_port != "" and env_port.is_valid_int():
+		var p := env_port.to_int()
+		if p > 0 and p <= 65535:
+			port = p
 	_connect_ws()
 
 func _process(delta: float) -> void:
@@ -207,6 +215,13 @@ func _request(method: String, path: String, body: Dictionary) -> Dictionary:
 	var result: Array = await http.request_completed
 	http.queue_free()
 	_http_inflight -= 1
+	var req_result: int = int(result[0])
+	if req_result != HTTPRequest.RESULT_SUCCESS:
+		var net_msg := "请求未完成：%s（状态 %d）" % [path, req_result]
+		last_error = net_msg
+		var net_err := {"ok": false, "error": {"message": net_msg, "code": "network_error"}}
+		request_finished.emit(path, false, net_err)
+		return net_err
 	var res_code: int = int(result[1])
 	var raw: PackedByteArray = result[3]
 	var text := raw.get_string_from_utf8()
@@ -218,13 +233,19 @@ func _request(method: String, path: String, body: Dictionary) -> Dictionary:
 		return {"ok": false, "error": {"message": msg2, "code": "bad_response"}}
 	var ok := res_code >= 200 and res_code < 300
 	if not ok:
-		last_error = str((parsed.get("error", {}) as Dictionary).get("message", "HTTP %d" % res_code))
+		var err_val = parsed.get("error")
+		if typeof(err_val) == TYPE_DICTIONARY:
+			last_error = str((err_val as Dictionary).get("message", "HTTP %d" % res_code))
+		elif err_val != null and str(err_val) != "":
+			last_error = str(err_val)
+		else:
+			last_error = "HTTP %d" % res_code
 	request_finished.emit(path, ok, parsed)
 	return parsed
 
 func ping() -> void:
 	if _ws != null and _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
-		_ws.put_packet(JSON.stringify({"type": "ping", "id": 0}).to_utf8_buffer())
+		_ws.send_text(JSON.stringify({"type": "ping", "id": 0}))
 
 func reconnect_now() -> void:
 	last_error = ""

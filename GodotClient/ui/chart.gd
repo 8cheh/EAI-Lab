@@ -36,8 +36,8 @@ const PAD_LEFT := 62.0
 const PAD_RIGHT := 12.0
 const PAD_TOP := 56.0
 const PAD_BOTTOM := 30.0
-const COLOR_A := UiKit.ACCENT
-const COLOR_B := UiKit.WARN
+const COLOR_A := UiKit.ACCENT_GREEN
+const COLOR_B := Color("#38bdf8")
 
 
 func _ready() -> void:
@@ -65,7 +65,7 @@ func _ensure_styles() -> void:
 	_bg_style.set_border_width_all(1)
 	_bg_style.set_corner_radius_all(8)
 	_plot_style = StyleBoxFlat.new()
-	_plot_style.bg_color = UiKit.BG_DARK.darkened(0.25)
+	_plot_style.bg_color = Color("#080c12")
 	_plot_style.border_color = UiKit.BORDER_SOFT
 	_plot_style.set_border_width_all(1)
 	_plot_style.set_corner_radius_all(5)
@@ -143,17 +143,28 @@ func _draw() -> void:
 
 	# ---- 网格与刻度（网格更克制，刻度用等宽数字）
 	var grid := Color(1, 1, 1, 0.045)
-	var last_xv: int = -999999
+	var span := _xmax - _xmin
+	if span <= 4.0:
+		var start_i := int(ceil(_xmin))
+		var end_i := int(floor(_xmax))
+		for xv in range(start_i, end_i + 1):
+			var frac := (float(xv) - _xmin) / maxf(span, 1e-6)
+			var gx := _plot.position.x + _plot.size.x * frac
+			draw_line(Vector2(gx, _plot.position.y + 3.0),
+				Vector2(gx, _plot.end.y - 3.0), grid, 1.0)
+			if mono != null:
+				var label := "%d" % xv
+				var lw := mono.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
+				draw_string(mono, Vector2(gx - lw * 0.5, _plot.end.y + 15.0), label,
+					HORIZONTAL_ALIGNMENT_LEFT, -1, 10, UiKit.TEXT_DIM)
 	for i in range(5):
 		var t := float(i) / 4.0
-		var gx := _plot.position.x + _plot.size.x * t
-		draw_line(Vector2(gx, _plot.position.y + 3.0),
-			Vector2(gx, _plot.end.y - 3.0), grid, 1.0)
-		if mono != null:
-			# 轮次少时四舍五入会出现重复刻度（1,1,2,2），只画变化后的值
-			var xv := int(round(_xmin + (_xmax - _xmin) * t))
-			if xv != last_xv:
-				last_xv = xv
+		if span > 4.0:
+			var gx := _plot.position.x + _plot.size.x * t
+			draw_line(Vector2(gx, _plot.position.y + 3.0),
+				Vector2(gx, _plot.end.y - 3.0), grid, 1.0)
+			if mono != null:
+				var xv := int(round(_xmin + span * t))
 				var label := "%d" % xv
 				var lw := mono.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, 10).x
 				draw_string(mono, Vector2(gx - lw * 0.5, _plot.end.y + 15.0), label,

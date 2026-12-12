@@ -48,6 +48,13 @@ class _Http:
                 err = json.loads(body)
             except json.JSONDecodeError:
                 raise RobotError(f"HTTP {exc.code}: {body[:400]}", code="http_error") from exc
+            err_obj = err.get("error") if isinstance(err, dict) else None
+            if isinstance(err_obj, dict):
+                raise RobotError(
+                    err_obj.get("message", str(err_obj)),
+                    code=err_obj.get("code", "robot_error"),
+                    detail=err_obj.get("detail") or err_obj,
+                ) from exc
             detail = err.get("detail") if isinstance(err, dict) else None
             if isinstance(detail, dict):
                 raise RobotError(detail.get("message", str(detail)), code=detail.get("code", "robot_error"),
@@ -60,7 +67,14 @@ class _Http:
         except json.JSONDecodeError as exc:
             raise RobotError(f"后端返回了非 JSON 内容：{body[:200]}", code="bad_response") from exc
         if isinstance(out, dict) and out.get("ok") is False:
-            raise RobotError(out.get("error", "未知错误"), code=out.get("code", "robot_error"))
+            err_val = out.get("error", "未知错误")
+            if isinstance(err_val, dict):
+                raise RobotError(
+                    err_val.get("message", str(err_val)),
+                    code=err_val.get("code", "robot_error"),
+                    detail=err_val.get("detail") or err_val,
+                )
+            raise RobotError(str(err_val), code=out.get("code", "robot_error"))
         return out
 
 
@@ -230,19 +244,21 @@ class RobotAPI:
         return dets[0]
 
     def vision_pick(self, color: str | None = None, shape: str | None = None,
-                    approach_h: float = 0.12, grasp_depth: float = 0.012) -> dict[str, Any]:
+                    approach_h: float = 0.12, grasp_depth: float = 0.012,
+                    camera: str = "top_cam") -> dict[str, Any]:
         """视觉引导抓取：识别 → 三维定位 → IK → 接近 → 闭合夹爪 → 抬起。"""
         payload = {"color": color, "shape": shape, "approach_h": approach_h,
-                   "grasp_depth": grasp_depth}
+                   "grasp_depth": grasp_depth, "camera": camera}
         r = self._post("/api/vision/pick", payload)
         self.wait_idle(timeout=60.0)
         return r
 
     def vision_servo(self, color: str, shape: str | None = None, iterations: int = 4,
-                     tolerance: float = 0.01) -> dict[str, Any]:
+                     tolerance: float = 0.01, camera: str = "top_cam") -> dict[str, Any]:
         """简单视觉伺服：基于图像反馈迭代微调末端到目标上方。"""
         r = self._post("/api/vision/servo", {"color": color, "shape": shape,
-                                             "iterations": iterations, "tolerance": tolerance})
+                                             "iterations": iterations, "tolerance": tolerance,
+                                             "camera": camera})
         self.wait_idle(timeout=60.0)
         return r
 

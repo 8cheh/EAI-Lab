@@ -210,6 +210,15 @@ def _award(task: str, success: bool, duration: float, error_m: float | None,
 def run_benchmark(lab: Laboratory, task: str) -> dict[str, Any]:
     if task not in TASKS:
         raise LabError(f"未知 Benchmark 任务：{task}（可选 {list(TASKS)}）", code="unknown_task")
+    was_paused = bool(lab.engine.sim.paused)
+    lab.engine.sim.set_paused(False)
+    try:
+        return _run_benchmark_inner(lab, task)
+    finally:
+        lab.engine.sim.set_paused(was_paused)
+
+
+def _run_benchmark_inner(lab: Laboratory, task: str) -> dict[str, Any]:
     spec = TASKS[task]
     lab.load_preset(spec["preset"])
     _settle(lab, 60)
