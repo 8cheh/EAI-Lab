@@ -29,10 +29,10 @@ func _build() -> void:
 	var fk_box := VBoxContainer.new()
 	fk_box.add_theme_constant_override("separation", 4)
 	fk_box.add_child(UiKit.dim("由当前 6 个关节角计算机械臂末端（TCP）在基座坐标系下的位置与姿态。"))
-	fk_result = UiKit.label("尚未计算", 13)
+	fk_result = UiKit.mono("尚未计算", 13)
 	fk_result.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	fk_box.add_child(fk_result)
-	fk_box.add_child(UiKit.button("计算当前位姿 FK", _do_fk))
+	fk_box.add_child(UiKit.button("计算当前位姿 FK", _do_fk, UiKit.ACCENT_GREEN))
 	root.add_child(UiKit.panel(fk_box))
 
 	# ---- IK
@@ -55,17 +55,19 @@ func _build() -> void:
 	use_orientation.text = "同时约束末端姿态"
 	use_orientation.button_pressed = true
 	ik_box.add_child(use_orientation)
-	var row := HBoxContainer.new()
-	row.add_theme_constant_override("separation", 8)
-	row.add_child(UiKit.button("求解 IK", _do_ik))
+	var row := HFlowContainer.new()
+	row.add_theme_constant_override("h_separation", 8)
+	row.add_theme_constant_override("v_separation", 6)
+	row.add_child(UiKit.button("读取当前末端", _sync_ik_target))
+	row.add_child(UiKit.button("求解 IK", _do_ik, UiKit.ACCENT))
 	row.add_child(UiKit.button("执行 IK 结果", _exec_ik, UiKit.ACCENT_GREEN))
 	row.add_child(UiKit.button("测试不可达目标", _test_unreachable, UiKit.WARN))
 	ik_box.add_child(row)
 	ik_status = UiKit.label("等待求解", 13, UiKit.TEXT_DIM)
 	ik_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	ik_q = UiKit.label("", 13)
+	ik_q = UiKit.mono("", 13)
 	ik_q.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	ik_err = UiKit.label("", 12, UiKit.TEXT_DIM)
+	ik_err = UiKit.mono("", 12, UiKit.TEXT_DIM)
 	ik_box.add_child(ik_status)
 	ik_box.add_child(ik_q)
 	ik_box.add_child(ik_err)
@@ -141,6 +143,13 @@ func _exec_ik() -> void:
 		ik_status.text = "没有可执行的 IK 解，请先成功求解"
 		return
 	Api.cmd("robot.move_j", {"q": _ik_solution, "speed": 0.8})
+
+func _sync_ik_target() -> void:
+	var p: Vector3 = AppState.tcp_pos()
+	ik_inputs["x"].text = "%.1f" % (p.x * 1000.0)
+	ik_inputs["y"].text = "%.1f" % (p.y * 1000.0)
+	ik_inputs["z"].text = "%.1f" % (p.z * 1000.0)
+
 
 func _test_unreachable() -> void:
 	ik_inputs["x"].text = "1600"

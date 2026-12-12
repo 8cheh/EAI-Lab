@@ -98,7 +98,7 @@ func _load() -> void:
 		summary = r.get("summary", {})
 	_apply_summary(summary, items)
 	_build_cards(items)
-	status_label.text = "已从 GET /api/medals 读取 %d 枚勋章。" % items.size()
+	status_label.text = "已同步 %d 枚勋章定义。" % items.size()
 	status_label.add_theme_color_override("font_color", UiKit.TEXT_DIM)
 
 
@@ -172,11 +172,12 @@ func _make_card(m: Dictionary) -> PanelContainer:
 	var color := ApiUtil.hex_color(str(m.get("color", "")), UiKit.ACCENT) if earned else UiKit.TEXT_MUTED
 	var card := PanelContainer.new()
 	var sb := StyleBoxFlat.new()
-	sb.bg_color = UiKit.BG_PANEL if earned else UiKit.BG_INPUT
-	sb.border_color = color if earned else UiKit.BORDER_SOFT
+	sb.bg_color = UiKit.BG_CARD.lerp(color, 0.06) if earned else UiKit.BG_INPUT
+	sb.border_color = color.darkened(0.15) if earned else UiKit.BORDER_SOFT
 	sb.set_border_width_all(1)
-	sb.set_corner_radius_all(6)
-	sb.set_content_margin_all(8)
+	sb.border_width_left = 3 if earned else 1
+	sb.set_corner_radius_all(8)
+	sb.set_content_margin_all(10)
 	card.add_theme_stylebox_override("panel", sb)
 	card.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 

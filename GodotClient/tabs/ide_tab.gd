@@ -39,7 +39,7 @@ func _build() -> void:
 	root.add_theme_constant_override("separation", 8)
 	scroll.add_child(root)
 
-	root.add_child(UiKit.section("Python 编辑器（代码通过后端在独立进程中执行）"))
+	root.add_child(UiKit.section("Python 代码编辑器"))
 	var code_box := VBoxContainer.new()
 	code_box.add_theme_constant_override("separation", 4)
 	code_edit = CodeEdit.new()
@@ -47,6 +47,8 @@ func _build() -> void:
 	code_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	code_edit.wrap_mode = TextEdit.LINE_WRAPPING_NONE
 	code_edit.gutters_draw_line_numbers = true
+	code_edit.syntax_highlighter = _make_highlighter()
+	code_edit.gui_input.connect(_on_code_input)
 	var font := SystemFont.new()
 	font.font_names = PackedStringArray([
 		"Consolas", "Cascadia Mono", "Courier New", "DejaVu Sans Mono", "monospace"])
@@ -55,7 +57,7 @@ func _build() -> void:
 	code_edit.add_theme_font_size_override("font_size", 13)
 	code_box.add_child(code_edit)
 
-	run_btn = UiKit.button("运行", _run, UiKit.ACCENT_GREEN)
+	run_btn = UiKit.button("运行 (Ctrl+Enter)", _run, UiKit.ACCENT_GREEN)
 	stop_btn = UiKit.button("停止", _stop, UiKit.ERROR)
 	stop_btn.disabled = true
 	code_box.add_child(UiKit.hbox([
@@ -105,8 +107,38 @@ func _load_example() -> void:
 		_set_note("后端返回的示例代码为空", UiKit.WARN)
 		return
 	code_edit.text = code
-	_set_note("已从 /api/ide/example 载入示例脚本（%d 行）。" % code_edit.get_line_count(),
+	_set_note("已载入示例控制脚本（%d 行，按 Ctrl+Enter 或 F5 快速运行）。" % code_edit.get_line_count(),
 		UiKit.TEXT_DIM)
+
+
+func _make_highlighter() -> CodeHighlighter:
+	var hl := CodeHighlighter.new()
+	hl.number_color = Color("#fbbf24")
+	hl.symbol_color = Color("#94a3b8")
+	hl.function_color = Color("#60a5fa")
+	hl.member_variable_color = Color("#34d399")
+	for kw in [
+		"def", "class", "import", "from", "as", "if", "elif", "else",
+		"for", "while", "in", "return", "try", "except", "finally",
+		"with", "True", "False", "None", "and", "or", "not", "is",
+		"break", "continue", "pass", "raise", "yield", "lambda", "async", "await",
+	]:
+		hl.add_keyword_color(kw, Color("#c084fc"))
+	for bi in ["print", "range", "len", "float", "int", "str", "list", "dict", "robot", "time", "math"]:
+		hl.add_keyword_color(bi, Color("#38bdf8"))
+	hl.add_color_region("#", "", Color("#64748b"), true)
+	hl.add_color_region("\"", "\"", Color("#34d399"), false)
+	hl.add_color_region("'", "'", Color("#34d399"), false)
+	return hl
+
+
+func _on_code_input(event: InputEvent) -> void:
+	var k := event as InputEventKey
+	if k == null or not k.pressed or k.echo:
+		return
+	if k.keycode == KEY_F5 or (k.ctrl_pressed and (k.keycode == KEY_ENTER or k.keycode == KEY_KP_ENTER)):
+		_run()
+		code_edit.accept_event()
 
 
 # ------------------------------------------------------------------ 运行

@@ -98,7 +98,7 @@ func _build() -> void:
 	var joints_box := VBoxContainer.new()
 	joints_box.add_theme_constant_override("separation", 2)
 	var jp := UiKit.panel(joints_box)
-	root.add_child(UiKit.section("关节空间控制（拖动滑块会实时驱动机械臂；也可点“应用”一次给六个关节）"))
+	root.add_child(UiKit.section("关节空间控制"))
 	# 修复：该面板之前只创建未挂到界面树，导致整块关节滑块/读数消失。
 	root.add_child(jp)
 	var grid := GridContainer.new()
@@ -131,10 +131,10 @@ func _build() -> void:
 		spin.value_changed.connect(func(v: float):
 			slider.set_value_no_signal(v)
 			_queue_live(i))
-		var ro := UiKit.label("—", 12, UiKit.TEXT_DIM)
+		var ro := UiKit.mono("—", 12, UiKit.TEXT_DIM)
 		ro.custom_minimum_size = Vector2(120, 0)
 		grid.add_child(ro)
-		var lim := UiKit.label("±180°", 11, UiKit.TEXT_DIM)
+		var lim := UiKit.mono("±180°", 11, UiKit.TEXT_DIM)
 		grid.add_child(lim)
 		joint_sliders.append(slider)
 		joint_spins.append(spin)
@@ -199,19 +199,26 @@ func _build() -> void:
 	]))
 	root.add_child(UiKit.panel(cart_box))
 
-	# ---- 实时读数
-	root.add_child(UiKit.section("实时状态（来自 MuJoCo）"))
-	var info := VBoxContainer.new()
-	info.add_theme_constant_override("separation", 3)
-	tcp_label = UiKit.label("末端位姿：—", 13)
-	gripper_label = UiKit.label("夹爪：—", 13)
-	motion_label = UiKit.label("运动：空闲", 13)
-	collision_label = UiKit.label("碰撞：—", 13)
-	info.add_child(tcp_label)
-	info.add_child(gripper_label)
-	info.add_child(motion_label)
-	info.add_child(collision_label)
-	root.add_child(UiKit.panel(info))
+	# ---- 实时状态（2×2 指标卡片）
+	root.add_child(UiKit.section("实时状态"))
+	var stat_grid := GridContainer.new()
+	stat_grid.columns = 2
+	stat_grid.add_theme_constant_override("h_separation", 8)
+	stat_grid.add_theme_constant_override("v_separation", 8)
+	stat_grid.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	var c_tcp := UiKit.kv_card("末端位姿 (TCP)", "—", UiKit.ACCENT_GREEN)
+	var c_grip := UiKit.kv_card("夹爪状态", "—", UiKit.ACCENT)
+	var c_mot := UiKit.kv_card("运动状态", "空闲", UiKit.ACCENT_GREEN)
+	var c_coll := UiKit.kv_card("碰撞检测", "无", UiKit.TEXT_DIM)
+	tcp_label = c_tcp["value"]
+	gripper_label = c_grip["value"]
+	motion_label = c_mot["value"]
+	collision_label = c_coll["value"]
+	stat_grid.add_child(c_tcp["panel"])
+	stat_grid.add_child(c_grip["panel"])
+	stat_grid.add_child(c_mot["panel"])
+	stat_grid.add_child(c_coll["panel"])
+	root.add_child(stat_grid)
 
 	# ---- 场景与实验物体（任务 A：页面底部）
 	scene_editor = SceneEditor.new()
@@ -265,28 +272,28 @@ func _on_state(state: Dictionary) -> void:
 	var tcp: Dictionary = state.get("tcp", {})
 	var p: Array = tcp.get("pos", [0, 0, 0])
 	var e: Array = tcp.get("euler", [0, 0, 0])
-	tcp_label.text = "末端位姿：x=%.0f y=%.0f z=%.0f mm  |  RPY=%.1f° %.1f° %.1f°" % [
+	tcp_label.text = "x=%.0f y=%.0f z=%.0f mm\nRPY %.1f° %.1f° %.1f°" % [
 		float(p[0]) * 1000.0, float(p[1]) * 1000.0, float(p[2]) * 1000.0,
 		rad_to_deg(float(e[0])), rad_to_deg(float(e[1])), rad_to_deg(float(e[2]))]
 	var g: Dictionary = state.get("gripper", {})
-	gripper_label.text = "夹爪开口：%.1f mm（指令 %.1f mm）" % [
+	gripper_label.text = "开口 %.1f mm（目标 %.1f mm）" % [
 		float(g.get("opening_m", 0.0)) * 1000.0, float(g.get("command_m", 0.0)) * 1000.0]
 	var m: Dictionary = state.get("motion", {})
 	if bool(m.get("active", false)):
-		motion_label.text = "运动：%s  进度 %.0f%%" % [str(m.get("label", "")),
+		motion_label.text = "%s · %.0f%%" % [str(m.get("label", "")),
 			float(m.get("progress", 0.0)) * 100.0]
 	else:
 		# 修复：后端 idle 时 error 为 null，str(null) 会显示成 "<null>"。
 		var err_value = m.get("error", null)
 		var err := "" if err_value == null else str(err_value)
-		motion_label.text = "运动：空闲" + ("  上次错误：%s" % err if err != "" else "")
+		motion_label.text = "空闲" + ("\n上次错误：%s" % err if err != "" else "")
 	var coll: Dictionary = state.get("collision", {})
 	var pairs: Array = coll.get("pairs", [])
 	if pairs.is_empty():
-		collision_label.text = "碰撞：无"
+		collision_label.text = "无碰撞"
 		collision_label.add_theme_color_override("font_color", UiKit.TEXT_DIM)
 	else:
-		var txt := "碰撞 %d 处：" % pairs.size()
+		var txt := "%d 处碰撞：" % pairs.size()
 		for i in min(3, pairs.size()):
 			var pr: Dictionary = pairs[i]
 			txt += "[%s↔%s] " % [str(pr.get("a", "")), str(pr.get("b", ""))]
