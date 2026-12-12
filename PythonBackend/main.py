@@ -19,7 +19,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from app.api.server import create_app  # noqa: E402
-from app.config import SETTINGS  # noqa: E402
+from app.config import DATA_DIR, SETTINGS  # noqa: E402
 from app.lab import Laboratory  # noqa: E402
 
 
@@ -44,7 +44,7 @@ def main() -> int:
     print(f" 后端服务: http://{args.host}:{args.port}")
     print(f" 协议版本: {SETTINGS.protocol_version}   物理: MuJoCo {(mujoco_version())}")
     print(f" 控制频率: {SETTINGS.sim_control_hz:.0f} Hz   状态推送: {SETTINGS.state_hz:.0f} Hz")
-    print(f" 数据目录: {Path(__file__).resolve().parent.parent / 'Data'}")
+    print(f" 数据目录: {DATA_DIR}")
     print(" 按 Ctrl+C 退出")
     print("=" * 68)
     try:

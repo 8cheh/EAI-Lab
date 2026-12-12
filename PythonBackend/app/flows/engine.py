@@ -82,6 +82,10 @@ class FlowEngine:
     def add_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
         self._listeners.append(fn)
 
+    def remove_listener(self, fn: Callable[[dict[str, Any]], None]) -> None:
+        if fn in self._listeners:
+            self._listeners.remove(fn)
+
     def _emit(self, node_id: str | None, status: str, message: str = "",
               extra: dict[str, Any] | None = None) -> None:
         payload = {"node_id": node_id, "status": status, "message": message,
@@ -112,19 +116,24 @@ class FlowEngine:
         for e in edges:
             if not isinstance(e, dict):
                 return ["每条连线必须是 JSON 对象"]
-        ids = {n.get("id") for n in nodes}
         if not nodes:
             return ["流程图是空的"]
+        ids: set[str] = set()
+        for n in nodes:
+            nid = n.get("id")
+            if not nid or not isinstance(nid, str):
+                errors.append(f"节点缺少有效的 id：{n}")
+            elif nid in ids:
+                errors.append(f"节点 id 重复：{nid}")
+            else:
+                ids.add(nid)
+            if n.get("type") not in NODE_DEFS:
+                errors.append(f"未知节点类型：{n.get('type')}")
         types = [n.get("type") for n in nodes]
         if "start" not in types:
             errors.append("缺少开始节点")
         if "end" not in types:
             errors.append("缺少结束节点")
-        for n in nodes:
-            if n.get("type") not in NODE_DEFS:
-                errors.append(f"未知节点类型：{n.get('type')}")
-            if n.get("id") not in ids:
-                errors.append(f"节点缺少 id：{n}")
         for e in graph.get("edges") or []:
             if e.get("from") not in ids:
                 errors.append(f"连线起点不存在：{e.get('from')}")
@@ -211,7 +220,9 @@ class FlowEngine:
                 current = out_edges.get((node["id"], nxt_port))
             with self.lock:
                 self.state.running = False
-            self._emit(None, "finished", "流程执行完成" if not self.state.error else self.state.error)
+                was_stopped = self.state.stopped
+            if not was_stopped:
+                self._emit(None, "finished", "流程执行完成" if not self.state.error else self.state.error)
         except FlowError as exc:
             self._fail(exc.node_id, str(exc))
         except Exception as exc:  # pragma: no cover - 兜底
@@ -227,6 +238,18 @@ class FlowEngine:
             self.state.running = False
         self._emit(node_id, "error", message)
 
+    def _wait_motion(self, timeout: float = 60.0) -> None:
+        ctrl = getattr(self.lab, "controller", None) or getattr(
+            getattr(self.lab, "engine", None), "controller", None
+        )
+        if ctrl is None:
+            return
+        t0 = time.monotonic()
+        while ctrl.state().get("active") and not self.state.stopped:
+            if time.monotonic() - t0 > timeout:
+                raise FlowError("等待机器人运动超时", self.state.current_node)
+            time.sleep(0.01)
+
     def _exec_node(self, node: dict[str, Any], nodes: dict[str, dict[str, Any]],
                    loop_counts: dict[str, int]) -> str | None:
         ntype = node["type"]
@@ -236,12 +259,14 @@ class FlowEngine:
         if ntype == "joint_move":
             q = p.get("q") or [0, 0.9, 2.0, 0, 0.24, 0]
             lab.move_j(q, speed=float(p.get("speed", 1.0)), label="节点：关节运动")
+            self._wait_motion()
             return "out"
         if ntype == "cartesian_move":
             pos = p.get("position") or [0.35, 0.0, 0.2]
             orientation = p.get("orientation")
             lab.move_l(pos, euler=orientation, speed=float(p.get("speed", 0.1)),
                        label="节点：末端运动")
+            self._wait_motion()
             return "out"
         if ntype == "gripper":
             action = p.get("action", "open")
@@ -285,10 +310,13 @@ class FlowEngine:
             pos = p.get("position") or [0.32, -0.2, 0.14]
             rh = float(p.get("release_height", 0.05))
             lab.move_l([pos[0], pos[1], pos[2] + rh], speed=0.1, label="节点：移动到放置点上方")
+            self._wait_motion()
             lab.move_l(pos, speed=0.06, label="节点：下降到放置点")
+            self._wait_motion()
             lab.gripper_open()
             time.sleep(0.3)
             lab.move_l([pos[0], pos[1], pos[2] + rh], speed=0.1, label="节点：抬升")
+            self._wait_motion()
             return "out"
         if ntype == "condition":
             var = p.get("variable", "detected")
@@ -347,14 +375,18 @@ class FlowEngine:
                 break
             if t == "joint_move":
                 q = p.get("q") or [0, 0.9, 2.0, 0, 0.24, 0]
-                lines.append(f"{pad}robot.move_j({[round(float(v), 4) for v in q]})")
+                spd = float(p.get("speed", 1.0))
+                lines.append(f"{pad}robot.move_j({[round(float(v), 4) for v in q]}, speed={spd})")
             elif t == "cartesian_move":
                 pos = [round(float(v), 4) for v in (p.get("position") or [0.35, 0, 0.2])]
                 ori = p.get("orientation")
+                spd = float(p.get("speed", 0.1))
                 if ori:
-                    lines.append(f"{pad}robot.move_l(position={pos}, orientation={[round(float(v), 4) for v in ori]})")
+                    lines.append(
+                        f"{pad}robot.move_l(position={pos}, orientation={[round(float(v), 4) for v in ori]}, speed={spd})"
+                    )
                 else:
-                    lines.append(f"{pad}robot.move_l(position={pos})")
+                    lines.append(f"{pad}robot.move_l(position={pos}, speed={spd})")
             elif t == "gripper":
                 action = p.get("action", "open")
                 if action == "close":
@@ -367,20 +399,27 @@ class FlowEngine:
                 lines.append(f"{pad}robot.sleep({float(p.get('seconds', 0.5))})")
             elif t == "detect":
                 args = []
+                if p.get("camera"):
+                    args.append(f"camera={p['camera']!r}")
                 if p.get("color"):
-                    args.append(f"color='{p['color']}'")
+                    args.append(f"color={p['color']!r}")
                 if p.get("shape"):
-                    args.append(f"shape='{p['shape']}'")
+                    args.append(f"shape={p['shape']!r}")
                 lines.append(f"{pad}detections = robot.detect({', '.join(args)})")
+                lines.append(f"{pad}_flow_vars = {{'detections': detections, 'detected': bool(detections), 'last_detection': detections[0] if detections else None}}")
             elif t == "get_object_pos":
                 lines.append(f"{pad}target = detections[0]['pos_world'] if detections else None")
                 lines.append(f"{pad}print('目标位置:', target)")
             elif t == "vision_pick":
                 args = []
                 if p.get("color"):
-                    args.append(f"color='{p['color']}'")
+                    args.append(f"color={p['color']!r}")
                 if p.get("shape"):
-                    args.append(f"shape='{p['shape']}'")
+                    args.append(f"shape={p['shape']!r}")
+                if p.get("approach_h") is not None:
+                    args.append(f"approach_h={float(p['approach_h'])}")
+                if p.get("camera"):
+                    args.append(f"camera={p['camera']!r}")
                 lines.append(f"{pad}robot.vision_pick({', '.join(args)})")
             elif t == "place_at":
                 pos = [round(float(v), 4) for v in (p.get("position") or [0.32, -0.2, 0.14])]
@@ -400,10 +439,16 @@ class FlowEngine:
                 var = p.get("variable", "detected")
                 op = p.get("op", "==")
                 value = p.get("value")
-                lines.append(f"{pad}if robot.state.get('{var}') {op} {value!r}:")
+                lines.append(f"{pad}if locals().get('_flow_vars', {{}}).get({var!r}) {op} {value!r}:")
                 indent += 1
-                lines.append(f"{pad}    pass  # 条件成立分支")
-                indent -= 1
+                t_nxt = out_edges.get((node["id"], "true"))
+                if t_nxt is None:
+                    lines.append(f"{pad}    pass  # 条件成立分支")
+                    indent -= 1
+                    current = out_edges.get((node["id"], "false"))
+                    continue
+                current = t_nxt
+                continue
             # 前进
             nxt = out_edges.get((node["id"], "out")) or out_edges.get((node["id"], "true"))
             if nxt is None and t == "loop":

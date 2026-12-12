@@ -33,7 +33,7 @@ def _err(exc: Exception) -> JSONResponse:
     if isinstance(exc, LabError):
         return JSONResponse(status_code=400, content={
             "ok": False, "error": {"message": str(exc), "code": exc.code, "detail": exc.detail}})
-    if isinstance(exc, (ValueError, KeyError)):
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
         # 参数/类型错误：给用户看得懂的中文，同时保留原始信息便于排查
         return JSONResponse(status_code=400, content={
             "ok": False, "error": {"message": f"参数不合法：{exc}", "code": "bad_request",
@@ -86,9 +86,8 @@ class WSHub:
             for ws in dead:
                 self.clients.discard(ws)
 
-    def broadcast(self, msg: dict[str, Any], *, droppable: bool = False) -> None:
-        """从任意线程安全地投递消息；droppable=True 时队列满则丢弃（状态帧）。"""
-        if self._queue is None or self.loop is None:
+    def _enqueue(self, msg: dict[str, Any], droppable: bool) -> None:
+        if self._queue is None:
             return
         try:
             self._queue.put_nowait(msg)
@@ -104,7 +103,27 @@ class WSHub:
                 except Exception:
                     pass
 
+    def broadcast(self, msg: dict[str, Any], *, droppable: bool = False) -> None:
+        """从任意线程安全地投递消息；droppable=True 时队列满则丢弃（状态帧）。"""
+        loop = self.loop
+        if self._queue is None or loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._enqueue, msg, droppable)
+        except RuntimeError:
+            pass
+
     async def close_all(self) -> None:
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self._queue = None
+        self.loop = None
         for ws in list(self.clients):
             try:
                 await ws.close()
@@ -160,6 +179,9 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             yield
         finally:
             lab.engine.remove_state_listener(on_state)
+            lab.engine.remove_event_listener(on_event)
+            lab.medals.remove_listener(on_medal)
+            lab.flows.remove_listener(on_flow)
             await hub.close_all()
             lab.shutdown()
 
@@ -169,7 +191,7 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=SETTINGS.cors_origins,
         allow_origin_regex=r"^https?://(?:localhost|127\.0\.0\.1)(?::\d+)?$",
-        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
 
@@ -233,7 +255,8 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
 
     @app.get("/api/logs")
     def logs(request: Request, limit: int = 200):
-        return L(request).db.recent_logs(limit=limit)
+        clamped_limit = max(1, min(int(limit), 2000))
+        return L(request).db.recent_logs(limit=clamped_limit)
 
     @app.get("/api/events")
     def events(request: Request):
@@ -454,7 +477,8 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             return _ok(L(request).vision_servo(
                 color=str(payload.get("color", "red")), shape=payload.get("shape"),
                 iterations=int(payload.get("iterations", 4)),
-                tolerance=float(payload.get("tolerance", 0.01))))
+                tolerance=float(payload.get("tolerance", 0.01)),
+                camera=str(payload.get("camera", "top_cam"))))
         except Exception as exc:
             return _err(exc)
 
@@ -581,7 +605,9 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     @app.get("/api/replays/{replay_id}/frames")
     def replay_frames(request: Request, replay_id: int, start: int = 0, count: int = 300):
         try:
-            return _ok(L(request).replay_frames(replay_id, start=start, count=count))
+            safe_start = max(0, int(start))
+            safe_count = max(1, min(int(count), 5000))
+            return _ok(L(request).replay_frames(replay_id, start=safe_start, count=safe_count))
         except Exception as exc:
             return _err(exc)
 
@@ -875,8 +901,16 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                 if mtype == "ping":
                     await send({"type": "pong", "ts": time.time(), "id": msg.get("id")})
                 elif mtype == "cmd":
+                    raw_args = msg.get("args")
+                    cmd_args = {} if raw_args is None else raw_args
+                    if not isinstance(cmd_args, dict):
+                        await send({"type": "response", "id": msg.get("id"),
+                                    "ok": False,
+                                    "error": {"code": "bad_request", "message": "命令参数 args 必须是对象"}})
+                        continue
                     try:
-                        result, error = _dispatch(lab_, msg.get("cmd"), msg.get("args") or {})
+                        result, error = await asyncio.to_thread(
+                            _dispatch, lab_, msg.get("cmd"), cmd_args)
                     except Exception as exc:  # noqa: BLE001
                         result, error = None, {"code": "internal_error",
                                                "message": f"{type(exc).__name__}: {exc}"}

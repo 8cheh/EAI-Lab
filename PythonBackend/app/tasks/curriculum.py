@@ -142,6 +142,11 @@ def check_lesson(lab: Laboratory, lesson_id: str) -> dict[str, Any]:
     try:
         if passed:
             lab.db.set_lesson(lesson_id, True, evidence)
+        else:
+            saved = lab.db.get_lessons()
+            if lesson_id in saved and saved[lesson_id].get("passed"):
+                passed = True
+                evidence = str(saved[lesson_id].get("evidence", "")) + "（历史记录）"
     except Exception:
         pass
     return {"id": lesson_id, "title": lesson["title"], "passed": bool(passed),

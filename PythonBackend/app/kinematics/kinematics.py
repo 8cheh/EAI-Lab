@@ -11,6 +11,7 @@ FK 直接读取 MuJoCo 的刚体运动学结果（site 位姿），IK 使用阻�
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -81,6 +82,7 @@ class Kinematics:
     def __init__(self, model: mujoco.MjModel) -> None:
         self.model = model
         self.data = mujoco.MjData(model)
+        self._lock = threading.RLock()
         self.site_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, "tcp")
         if self.site_id < 0:
             raise RuntimeError("模型缺少 TCP site")
@@ -114,36 +116,40 @@ class Kinematics:
 
     def fk(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """正运动学：返回 TCP 世界位置 (3,) 与旋转矩阵 (3,3)。"""
-        q = np.asarray(q, dtype=np.float64).reshape(6)
-        self._set_q(q)
-        pos = np.array(self.data.site_xpos[self.site_id], dtype=np.float64)
-        mat = np.array(self.data.site_xmat[self.site_id], dtype=np.float64).reshape(3, 3)
-        return pos, mat
+        with self._lock:
+            q = np.asarray(q, dtype=np.float64).reshape(6)
+            self._set_q(q)
+            pos = np.array(self.data.site_xpos[self.site_id], dtype=np.float64)
+            mat = np.array(self.data.site_xmat[self.site_id], dtype=np.float64).reshape(3, 3)
+            return pos, mat
 
     def fk_full(self, q: np.ndarray) -> dict[str, Any]:
-        pos, mat = self.fk(q)
-        quat = np.zeros(4)
-        mujoco.mju_mat2Quat(quat, mat.flatten())
-        roll, pitch, yaw = quat_to_euler_xyz(quat)
-        jac_pos, _jac_rot = self.jacobian(q)
-        jj = jac_pos @ jac_pos.T
-        det = float(np.linalg.det(jj))
-        manip = math.sqrt(max(0.0, det))
-        cond = float(np.linalg.cond(jac_pos)) if det > 1e-14 else float("inf")
-        return {
-            "q": [float(v) for v in q],
-            "pos": [float(v) for v in pos],
-            "quat": [float(v) for v in quat],
-            "euler": [roll, pitch, yaw],
-            "manipulability": manip,
-            "condition": cond,
-        }
+        with self._lock:
+            pos, mat = self.fk(q)
+            quat = np.zeros(4)
+            mujoco.mju_mat2Quat(quat, mat.flatten())
+            roll, pitch, yaw = quat_to_euler_xyz(quat)
+            jac_pos, _jac_rot = self.jacobian(q)
+            jj = jac_pos @ jac_pos.T
+            det = float(np.linalg.det(jj))
+            manip = math.sqrt(max(0.0, det))
+            raw_cond = float(np.linalg.cond(jac_pos)) if det > 1e-14 else 1e6
+            cond = min(raw_cond, 1e6) if math.isfinite(raw_cond) else 1e6
+            return {
+                "q": [float(v) for v in q],
+                "pos": [float(v) for v in pos],
+                "quat": [float(v) for v in quat],
+                "euler": [roll, pitch, yaw],
+                "manipulability": manip,
+                "condition": cond,
+            }
 
     def jacobian(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        self._set_q(np.asarray(q, dtype=np.float64).reshape(6))
-        mujoco.mj_jacSite(self.model, self.data, self._jacp, self._jacr, self.site_id)
-        cols = [self.dof_adr[n] for n in JOINT_NAMES]
-        return self._jacp[:, cols].copy(), self._jacr[:, cols].copy()
+        with self._lock:
+            self._set_q(np.asarray(q, dtype=np.float64).reshape(6))
+            mujoco.mj_jacSite(self.model, self.data, self._jacp, self._jacr, self.site_id)
+            cols = [self.dof_adr[n] for n in JOINT_NAMES]
+            return self._jacp[:, cols].copy(), self._jacr[:, cols].copy()
 
     # ------------------------------------------------------------------ IK
     def ik(
@@ -185,22 +191,23 @@ class Kinematics:
             seeds.append(("home", np.clip(self.seeds[0], self.lower, self.upper)))
 
         best: IKResult | None = None
-        for seed_name, q0 in seeds:
-            res = self._dls(
-                target_pos, target_q, q0,
-                max_iters=max_iters, pos_tol=pos_tol, rot_tol=rot_tol,
-                damping=damping, orientation_weight=orientation_weight,
-                seed_name=seed_name,
-            )
-            if best is None or (res.pos_error_m + res.rot_error_rad) < (best.pos_error_m + best.rot_error_rad):
-                best = res
-            if res.ok:
-                return res
-        assert best is not None
-        if best.message == "":
-            dist = float(np.linalg.norm(target_pos - self.fk(np.clip(best.q, self.lower, self.upper))[0]))
-            best.message = (f"IK 未收敛：末端距离目标还有 {dist * 1000:.1f} mm")
-        return best
+        with self._lock:
+            for seed_name, q0 in seeds:
+                res = self._dls(
+                    target_pos, target_q, q0,
+                    max_iters=max_iters, pos_tol=pos_tol, rot_tol=rot_tol,
+                    damping=damping, orientation_weight=orientation_weight,
+                    seed_name=seed_name,
+                )
+                if best is None or (res.pos_error_m + res.rot_error_rad) < (best.pos_error_m + best.rot_error_rad):
+                    best = res
+                if res.ok:
+                    return res
+            assert best is not None
+            if best.message == "":
+                dist = float(np.linalg.norm(target_pos - self.fk(np.clip(best.q, self.lower, self.upper))[0]))
+                best.message = (f"IK 未收敛：末端距离目标还有 {dist * 1000:.1f} mm")
+            return best
 
     def _dls(
         self,
@@ -221,6 +228,7 @@ class Kinematics:
         rot_err_norm = 0.0
         damping_cur = damping
         stall = 0
+        prev_comb = math.inf
 
         def eval_q(qq: np.ndarray) -> tuple[float, float, float]:
             """返回 (位置误差范数, 姿态误差范数, 综合误差范数)。"""
@@ -257,10 +265,16 @@ class Kinematics:
                 return IKResult(True, q, pos_err_norm, rot_err_norm, iterations, singular,
                                 "IK 收敛", True, seed_name)
 
-            if it >= 8 and pos_err_norm > 0.5 * pos_tol and rot_err_norm < 3.0 * rot_tol:
+            comb_cur = float(np.linalg.norm(np.concatenate(
+                [pos_err, orientation_weight * rot_err_vec])) if target_q is not None
+                else pos_err_norm)
+            if prev_comb - comb_cur < 1e-6:
                 stall += 1
-                if stall > 6:
+                if it >= 12 and stall > 8:
                     break
+            else:
+                stall = 0
+            prev_comb = comb_cur
 
             mujoco.mj_jacSite(self.model, self.data, self._jacp, self._jacr, self.site_id)
             cols = [self.dof_adr[n] for n in JOINT_NAMES]
@@ -358,23 +372,24 @@ class Kinematics:
         best_ok: IKResult | None = None
         best_cost = math.inf
         last: IKResult | None = None
-        for name, q0 in cand:
-            res = self._dls(target_pos, tq, q0, max_iters=max_iters, pos_tol=pos_tol,
-                            rot_tol=rot_tol, damping=damping,
-                            orientation_weight=orientation_weight, seed_name=name)
-            last = res
-            if not res.ok:
-                continue
-            # 关节距离按限位行程归一化，避免大行程关节主导
-            span = np.maximum(self.upper - self.lower, 1e-3)
-            cost = float(np.linalg.norm((res.q - q_prev) / span))
-            if cost < best_cost:
-                best_cost = cost
-                best_ok = res
-        if best_ok is not None:
-            return best_ok
-        return last if last is not None else IKResult(False, q_prev, math.inf, math.inf, 0,
-                                                      False, "IK 无可用种子", False, "none")
+        with self._lock:
+            for name, q0 in cand:
+                res = self._dls(target_pos, tq, q0, max_iters=max_iters, pos_tol=pos_tol,
+                                rot_tol=rot_tol, damping=damping,
+                                orientation_weight=orientation_weight, seed_name=name)
+                last = res
+                if not res.ok:
+                    continue
+                # 关节距离按限位行程归一化，避免大行程关节主导
+                span = np.maximum(self.upper - self.lower, 1e-3)
+                cost = float(np.linalg.norm((res.q - q_prev) / span))
+                if cost < best_cost:
+                    best_cost = cost
+                    best_ok = res
+            if best_ok is not None:
+                return best_ok
+            return last if last is not None else IKResult(False, q_prev, math.inf, math.inf, 0,
+                                                          False, "IK 无可用种子", False, "none")
 
     # -------------------------------------------------------------- 工具
     def joint_limits_ok(self, q: np.ndarray) -> bool:

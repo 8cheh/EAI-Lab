@@ -75,3 +75,13 @@ class RGBDRenderer:
 
     def available_cameras(self) -> list[str]:
         return list(self._camera_ids)
+
+    def close(self) -> None:
+        """释放持有的 OpenGL 离屏渲染器上下文。"""
+        with self.lock:
+            for r in self._renderers.values():
+                try:
+                    r.close()
+                except Exception:
+                    pass
+            self._renderers.clear()
