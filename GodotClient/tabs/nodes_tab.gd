@@ -53,7 +53,7 @@ func _build() -> void:
 	scroll.add_child(root)
 
 	# ---- 流程文件
-	root.add_child(UiKit.section("流程文件（保存在后端数据库，可在任意客户端重新打开）"))
+	root.add_child(UiKit.section("流程管理"))
 	var file_box := VBoxContainer.new()
 	file_box.add_theme_constant_override("separation", 4)
 	flow_name_edit = UiKit.line_edit("我的流程", "流程名称")
@@ -71,7 +71,7 @@ func _build() -> void:
 		UiKit.button("删除", _delete_flow, UiKit.ERROR),
 		UiKit.button("刷新列表", _refresh_flow_list),
 	]))
-	file_box.add_child(UiKit.dim("保存会把当前画布上的节点与连线提交给 POST /api/flows；加载读取 /api/flows/{name}。"))
+	file_box.add_child(UiKit.dim("保存或加载流程图配置；流程在后端运行，并实时反馈节点状态。"))
 	status_label = UiKit.label("尚未读取节点定义", 12, UiKit.TEXT_DIM)
 	status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	file_box.add_child(status_label)
@@ -91,6 +91,7 @@ func _build() -> void:
 	run_box.add_child(UiKit.hbox([
 		UiKit.button("生成 Python 代码", _to_python),
 		UiKit.button("刷新执行状态", _refresh_flow_status),
+		UiKit.button("重置视角", func() -> void: canvas.reset_view()),
 		UiKit.button("清空日志", _clear_log),
 	]))
 	run_box.add_child(UiKit.dim("运行会在 MuJoCo 中真实执行节点动作；节点状态由后端 WebSocket 的 flow 消息实时着色。"))
@@ -160,7 +161,7 @@ func _build() -> void:
 	py_panel = PanelContainer.new()
 	var py_box := VBoxContainer.new()
 	py_box.add_theme_constant_override("separation", 4)
-	py_box.add_child(UiKit.label("等价 Python 代码（POST /api/flows/to_python）", 14, UiKit.ACCENT))
+	py_box.add_child(UiKit.label("等价 Python 代码", 14, UiKit.ACCENT))
 	# 修复：原来用 CodeEdit 显示只读代码，在这台机器上 SystemFont 行高异常（约 36 px/行），
 	# 6 行代码被撑满面板、文字稀疏；只读展示用 RichTextLabel 行高正常。
 	py_code = RichTextLabel.new()
@@ -188,14 +189,14 @@ func _load_defs() -> void:
 	var err := ApiUtil.api_error(r)
 	if err != "":
 		_set_status("读取节点定义失败：%s" % err, UiKit.ERROR)
-		_log("system", "读取 /api/flows/node_defs 失败：%s" % err)
+		_log("system", "读取节点定义失败：%s" % err)
 		return
 	defs = r
 	canvas.set_defs(defs)
 	_build_palette()
 	if canvas.nodes.is_empty():
 		_build_default_graph()
-	_set_status("已从 /api/flows/node_defs 读取 %d 种节点类型。" % defs.size(), UiKit.ACCENT_GREEN)
+	_set_status("已加载 %d 种节点类型。" % defs.size(), UiKit.ACCENT_GREEN)
 
 
 func _build_palette() -> void:
@@ -321,6 +322,11 @@ func _delete_flow() -> void:
 	if name == "":
 		_set_status("请先选择要删除的流程。", UiKit.ERROR)
 		return
+	UiKit.confirm(self, "删除流程",
+		"确定从后端数据库永久删除流程「%s」吗？" % name, func() -> void: _do_delete_flow(name))
+
+
+func _do_delete_flow(name: String) -> void:
 	var r: Dictionary = await ApiUtil.request("DELETE", "/api/flows/%s" % name.uri_encode())
 	if not bool(r.get("ok", false)):
 		_set_status("删除失败：%s" % ApiUtil.error_text(r), UiKit.ERROR)

@@ -38,6 +38,8 @@ var _link_port := ""
 var _link_pos := Vector2.ZERO
 var _serial := 0
 var _edge_serial := 0
+var _body_styles: Dictionary = {}
+var _head_styles: Dictionary = {}
 
 
 func _ready() -> void:
@@ -135,13 +137,18 @@ func load_graph(graph: Dictionary) -> void:
 	queue_redraw()
 
 
+func reset_view() -> void:
+	_pan = Vector2.ZERO
+	queue_redraw()
+
+
 func add_node(type_name: String) -> String:
 	var def := _node_def({"type": type_name, "params": {}})
 	var params: Dictionary = {}
 	if typeof(def.get("params", null)) == TYPE_DICTIONARY:
 		params = (def.get("params", {}) as Dictionary).duplicate(true)
 	var node_id := _new_node_id(type_name)
-	var base := _pan + size * 0.5 - Vector2(NODE_W * 0.5, 40.0) + Vector2(24.0, 18.0) * Vector2(nodes.size() % 6, nodes.size() % 6)
+	var base := size * 0.5 - _pan - Vector2(NODE_W * 0.5, 40.0) + Vector2(24.0, 18.0) * Vector2(nodes.size() % 6, nodes.size() % 6)
 	nodes.append({
 		"id": node_id,
 		"type": type_name,
@@ -283,8 +290,8 @@ func _hit_output_port(p: Vector2) -> Dictionary:
 # ------------------------------------------------------------------ 绘制
 func _draw() -> void:
 	# 背景与点阵
-	draw_rect(Rect2(Vector2.ZERO, size), Color(0.10, 0.11, 0.13), true)
-	var grid_col := Color(0.16, 0.17, 0.20)
+	draw_rect(Rect2(Vector2.ZERO, size), Color("#0c111a"), true)
+	var grid_col := Color(1.0, 1.0, 1.0, 0.04)
 	var step := 28.0
 	var x := fmod(_pan.x, step)
 	while x < size.x:
@@ -380,17 +387,25 @@ func _draw_node(n: Dictionary) -> void:
 	if selected:
 		border = Color(0.95, 0.96, 0.98)
 
-	var body := StyleBoxFlat.new()
-	body.bg_color = Color(0.16, 0.17, 0.20)
-	body.border_color = border
-	body.set_border_width_all(2 if selected else 1)
-	body.set_corner_radius_all(7)
+	var bkey := "%s_%d" % [border.to_html(false), 2 if selected else 1]
+	var body: StyleBoxFlat = _body_styles.get(bkey, null)
+	if body == null:
+		body = StyleBoxFlat.new()
+		body.bg_color = UiKit.BG_CARD
+		body.border_color = border
+		body.set_border_width_all(2 if selected else 1)
+		body.set_corner_radius_all(8)
+		_body_styles[bkey] = body
 	draw_style_box(body, rect)
 
-	var head := StyleBoxFlat.new()
-	head.bg_color = type_color.darkened(0.34)
-	head.corner_radius_top_left = 7
-	head.corner_radius_top_right = 7
+	var hkey := type_color.to_html(false)
+	var head: StyleBoxFlat = _head_styles.get(hkey, null)
+	if head == null:
+		head = StyleBoxFlat.new()
+		head.bg_color = type_color.darkened(0.32)
+		head.corner_radius_top_left = 8
+		head.corner_radius_top_right = 8
+		_head_styles[hkey] = head
 	draw_style_box(head, Rect2(rect.position, Vector2(rect.size.x, HEADER_H)))
 
 	var font := get_theme_default_font()
@@ -452,7 +467,7 @@ func _handle_mouse_button(mb: InputEventMouseButton) -> void:
 		if _link_from != "":
 			_link_from = ""
 			queue_redraw()
-			accept_event()
+		accept_event()
 		return
 	if mb.button_index != MOUSE_BUTTON_LEFT:
 		return

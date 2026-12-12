@@ -388,7 +388,7 @@ func _rebuild_rows() -> void:
 		var color_l := UiKit.label(_color_zh(o), 12, _color_of(o))
 		color_l.custom_minimum_size = Vector2(56, 0)
 		rows_grid.add_child(color_l)
-		var pos_l := UiKit.label(_fmt_pos_mm(o.get("pos", [])), 12, UiKit.TEXT)
+		var pos_l := UiKit.mono(_fmt_pos_mm(o.get("pos", [])), 12, UiKit.TEXT)
 		pos_l.custom_minimum_size = Vector2(168, 0)
 		pos_l.clip_text = true
 		rows_grid.add_child(pos_l)
@@ -425,7 +425,7 @@ func _sync_selection_label() -> void:
 	var pos: Array = obj.get("pos", [])
 	var z_mm := float(pos[2]) * 1000.0 if pos.size() >= 3 else 0.0
 	sel_label.text = "选中：%s（%s%s）· Z 保持 %.0f mm" % [
-		str(obj.get("name", _sel_id)), _kind_zh(obj), _color_zh(obj), z_mm]
+		str(obj.get("name", _sel_id)), _color_zh(obj), _kind_zh(obj), z_mm]
 	sel_label.add_theme_color_override("font_color", UiKit.ACCENT_GREEN)
 	sel_label.tooltip_text = "object_id = %s" % _sel_id
 
