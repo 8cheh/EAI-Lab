@@ -12,6 +12,7 @@ extends Control
 ##  · 页签栏：序号图标 + 更明显的选中态 + hover；切换时 120 ms 淡入（Tween modulate）
 
 const UiKit = preload("res://ui/ui_kit.gd")
+const PipVisionScript = preload("res://ui/pip_vision_overlay.gd")
 
 ## 11 个标签页：icon 用 Unicode 序号/符号（不引入外部字体），desc 用于页签 tooltip。
 const TAB_DEFS := [
@@ -106,6 +107,20 @@ var motion_pct: Label
 # 其它
 var labels_check: CheckBox
 var gi_option: OptionButton
+var debug_menu_btn: MenuButton
+var robot_option: OptionButton
+var pip_overlay: PanelContainer
+var _robot_profiles: Array = []
+var _robot_syncing: bool = false
+var _debug_flags: Dictionary = {
+	"collision_wireframe": false,
+	"contacts": false,
+	"gizmos": false,
+	"trajectory": true,
+	"pip": false,
+	"interpolation": true,
+}
+var _env_style: String = "studio"
 var _cam_buttons: Dictionary = {}
 var _cam_active := ""
 var _fps_accum: float = 0.0
@@ -122,13 +137,12 @@ var _perf_elapsed: float = 0.0
 var _perf_next: float = 1.0
 var _perf_file: FileAccess = null
 var _perf_last_states: int = 0
-var _last_object_ids: String = ""
+var _local_scene_revision: int = 0
 var _display_refreshing: bool = false
 var _quest_time: float = 0.0
 var _quest_busy: bool = false
 var _quest_expanded := false
 var _perf_poll_accum: float = 0.0
-var _applied_low_end: bool = false
 var _tab_fade: Tween = null
 var _conn_connected := false
 var _conn_error := ""
@@ -139,9 +153,11 @@ func _ready() -> void:
 	theme = UiKit.make_theme()
 	_build_ui()
 	AppState.state_changed.connect(_on_state)
-	AppState.settings_changed.connect(_on_settings)
 	AppState.model_changed.connect(_on_model)
 	AppState.logs_changed.connect(_on_logs)
+	AppState.settings_changed.connect(_on_settings_changed)
+	AppState.debug_markers_changed.connect(_on_debug_markers)
+	AppState.object_selected.connect(_on_object_selected)
 	AppState.replay_frame_requested.connect(_on_replay_frame)
 	AppState.replay_mode_changed.connect(_on_replay_mode)
 	Api.connection_changed.connect(_on_connection)
@@ -151,13 +167,16 @@ func _ready() -> void:
 	_on_replay_mode(AppState.replay_active)
 	_apply_responsive_layout.call_deferred()
 	_refresh_perf.call_deferred()
+	_refresh_robots.call_deferred()
 	# 补一次：若 hello / model 在 _build_ui 期间就已到达，信号不会重放，
 	# 这里按已有 AppState.model 建一次 3D 场景（与 control_tab 的补数据做法一致），
 	# 避免偶发的「3D 视图空白」。
 	if not AppState.settings.is_empty():
-		_on_settings(AppState.settings)
+		_on_settings_changed(AppState.settings, false)
 	if not AppState.model.is_empty():
 		_on_model(AppState.model)
+	if not AppState.debug_markers.is_empty():
+		_on_debug_markers(AppState.debug_markers)
 	# 诊断/验收用：EAI_SHOT=<png 路径> 时延迟若干秒截图并退出；EAI_SHOT_TAB 选择标签页序号
 	_shot_path = OS.get_environment("EAI_SHOT")
 	if _shot_path != "":
@@ -173,6 +192,7 @@ func _ready() -> void:
 		var delay_env := OS.get_environment("EAI_SHOT_DELAY")
 		if delay_env != "":
 			_shot_delay = maxf(0.0, float(delay_env))
+		_apply_shot_debug_env.call_deferred()
 	# 性能采样：EAI_PERF_LOG=<csv 路径> + EAI_PERF_SECONDS=<秒>，用于低配置实测
 	_perf_path = OS.get_environment("EAI_PERF_LOG")
 	if _perf_path != "":
@@ -391,16 +411,36 @@ func _build_left(split: Control) -> void:
 			lab_view.set_labels_visible(on))
 	toolbar.add_child(labels_check)
 	gi_option = OptionButton.new()
-	for gi_label in ["光影·关", "光影·均衡", "光影·高"]:
-		gi_option.add_item(gi_label)
+	for q_label in ["画质·极速", "画质·均衡", "画质·真实", "画质·影视"]:
+		gi_option.add_item(q_label)
 	gi_option.selected = 1
 	gi_option.add_theme_font_size_override("font_size", 11)
-	gi_option.custom_minimum_size = Vector2(82, 26)
-	gi_option.tooltip_text = "实时全局光照（SDFGI）画质：关/均衡/高"
+	gi_option.custom_minimum_size = Vector2(88, 26)
+	gi_option.tooltip_text = "统一 3D 渲染画质预设（抗锯齿 / 阴影 / SSAO / SDFGI / SSR）"
 	gi_option.item_selected.connect(func(idx: int):
-		if lab_view != null and lab_view.has_method("set_gi_quality"):
-			lab_view.set_gi_quality(idx))
+		if lab_view != null and lab_view.has_method("set_quality_preset"):
+			lab_view.set_quality_preset(idx, true))
 	toolbar.add_child(gi_option)
+
+	debug_menu_btn = MenuButton.new()
+	debug_menu_btn.text = "视图调试 ▾"
+	debug_menu_btn.theme = UiKit.make_theme()
+	debug_menu_btn.flat = false
+	debug_menu_btn.add_theme_font_size_override("font_size", 11)
+	debug_menu_btn.custom_minimum_size = Vector2(84, 26)
+	debug_menu_btn.tooltip_text = "碰撞线框 / 接触力矢量 / 三轴 Gizmo / 规划轨迹 / MuJoCo 画中画 / 环境风格"
+	_build_debug_menu(debug_menu_btn.get_popup())
+	toolbar.add_child(debug_menu_btn)
+
+	robot_option = OptionButton.new()
+	robot_option.add_theme_font_size_override("font_size", 11)
+	robot_option.custom_minimum_size = Vector2(104, 26)
+	robot_option.tooltip_text = "在线热切换机器人物理模型（内置 EAI-A6 或 SimulationModels/robots 外部 MJCF/URDF）"
+	robot_option.add_item("EAI-A6 (6DOF)")
+	robot_option.set_item_metadata(0, "eai_a6")
+	robot_option.item_selected.connect(_on_robot_selected)
+	toolbar.add_child(robot_option)
+
 	var flex0 := Control.new()
 	flex0.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	toolbar.add_child(flex0)
@@ -471,16 +511,34 @@ func _build_left(split: Control) -> void:
 	viewport = SubViewport.new()
 	viewport.own_world_3d = true
 	viewport.handle_input_locally = false
-	viewport.msaa_3d = Viewport.MSAA_4X
-	viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	view_container.add_child(viewport)
 	lab_view = preload("res://lab_view.gd").new()
 	lab_view.name = "LabView"
 	viewport.add_child(lab_view)
-	view_container.gui_input.connect(lab_view.handle_viewport_input)
-	if gi_option != null and lab_view.has_method("gi_quality"):
-		gi_option.selected = lab_view.gi_quality()
+	_sync_cam_button("orbit")
+	view_container.gui_input.connect(func(ev: InputEvent):
+		if lab_view != null:
+			lab_view.handle_viewport_input(ev, view_container.size))
+	if lab_view.has_signal("cameras_changed"):
+		lab_view.cameras_changed.connect(func(names: Array):
+			if pip_overlay != null and pip_overlay.has_method("set_cameras"):
+				pip_overlay.set_cameras(names))
+	if gi_option != null and lab_view.has_method("quality_preset"):
+		gi_option.selected = lab_view.quality_preset()
+
+	# PiP MuJoCo 实时离屏相机画中画（3D 视口右上角，默认隐藏，由视图调试菜单开关）
+	pip_overlay = PipVisionScript.new()
+	pip_overlay.name = "PipVisionOverlay"
+	pip_overlay.anchor_left = 1.0
+	pip_overlay.anchor_right = 1.0
+	pip_overlay.anchor_top = 0.0
+	pip_overlay.anchor_bottom = 0.0
+	pip_overlay.offset_left = -268
+	pip_overlay.offset_right = -10
+	pip_overlay.offset_top = 10
+	pip_overlay.offset_bottom = 228
+	overlay.add_child(pip_overlay)
 
 	# 勋章解锁浮动通知（3D 视口左下角）
 	_toast_label = UiKit.label("", 12, Color("#ecfdf5"))
@@ -764,50 +822,196 @@ func _goto_tab(idx: int) -> void:
 
 
 # ================================================================== 事件
-## 后端 low_end_mode 变化（hello / 轮询 /api/perf）时切换 3D 画质档位。
-func _on_settings(settings: Dictionary) -> void:
-	if not settings.has("low_end_mode"):
-		return
-	var low_end := bool(settings.get("low_end_mode", false))
-	if low_end == _applied_low_end:
-		return
-	_applied_low_end = low_end
-	_apply_viewport_profile(low_end)
-	if lab_view != null and lab_view.has_method("apply_performance_profile"):
-		lab_view.apply_performance_profile(low_end)
-		if gi_option != null and lab_view.has_method("gi_quality"):
-			gi_option.selected = lab_view.gi_quality()
-
-
-func _apply_viewport_profile(low_end: bool) -> void:
-	if viewport == null:
-		return
-	if low_end:
-		viewport.msaa_3d = Viewport.MSAA_DISABLED
-		viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
-		viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
-	else:
-		viewport.msaa_3d = Viewport.MSAA_4X
-		viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
-		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
-
-
 func _on_model(model: Dictionary) -> void:
-	if lab_view != null and model.has("display"):
-		lab_view.build(model.get("display", {}), model.get("scene", {}))
-		lab_view.set_camera_mode("orbit")
-		_sync_cam_button("orbit")
+	var disp: Dictionary = model.get("display", {})
 	var sc: Dictionary = model.get("scene", {})
+	var rev := int(model.get("scene_revision", disp.get("scene_revision", 0)))
+	if rev > 0:
+		_local_scene_revision = rev
+	if lab_view != null and model.has("display"):
+		lab_view.build(disp, sc)
 	if header_scene != null:
-		header_scene.text = "场景 %s · %d 物体" % [str(sc.get("name", "—")),
-			int((sc.get("objects", []) as Array).size())]
-	var ids: Array[String] = []
-	for o in sc.get("objects", []):
-		ids.append(str(o.get("object_id", o.get("id", ""))))
-	_last_object_ids = ",".join(ids)
+		var prof := str((model.get("robot", {}) as Dictionary).get("profile_id", disp.get("robot_profile", "")))
+		var prof_tag := (" · %s" % prof) if prof != "" else ""
+		header_scene.text = "场景 %s · %d 物体%s" % [str(sc.get("name", "—")),
+			int((sc.get("objects", []) as Array).size()), prof_tag]
+		_sync_robot_dropdown(prof)
 
 
-## 场景物体集合变化后重新拉取显示几何并重建 3D 网格（避免残影）。
+func _on_debug_markers(markers: Dictionary) -> void:
+	if lab_view != null and lab_view.has_method("set_debug_markers"):
+		lab_view.set_debug_markers(markers)
+
+
+func _on_object_selected(oid: String) -> void:
+	if lab_view != null and lab_view.has_method("select_object"):
+		lab_view.select_object(oid)
+
+
+func _build_debug_menu(popup: PopupMenu) -> void:
+	popup.clear()
+	popup.hide_on_checkable_item_selection = false
+	popup.add_check_item("碰撞体线框", 0)
+	popup.add_check_item("实时接触力箭头", 1)
+	popup.add_check_item("世界 / TCP 三轴 Gizmo", 2)
+	popup.add_check_item("规划轨迹与目标预览", 3)
+	popup.add_check_item("PiP MuJoCo 相机画中画", 4)
+	popup.add_check_item("60 FPS 状态插值平滑", 5)
+	popup.add_separator("环境风格")
+	popup.add_radio_check_item("深色实验室（默认）", 10)
+	popup.add_radio_check_item("科研白棚（论文配图）", 11)
+	popup.add_radio_check_item("极简高帧率视口", 12)
+	popup.add_separator("相机快捷操作")
+	popup.add_item("聚焦选中 / 工作区 (F)", 20)
+	popup.add_item("复位默认视角 (0)", 21)
+	popup.id_pressed.connect(_on_debug_menu_id)
+	_sync_debug_menu_checks(popup)
+
+
+func _sync_debug_menu_checks(popup: PopupMenu) -> void:
+	popup.set_item_checked(popup.get_item_index(0), bool(_debug_flags["collision_wireframe"]))
+	popup.set_item_checked(popup.get_item_index(1), bool(_debug_flags["contacts"]))
+	popup.set_item_checked(popup.get_item_index(2), bool(_debug_flags["gizmos"]))
+	popup.set_item_checked(popup.get_item_index(3), bool(_debug_flags["trajectory"]))
+	popup.set_item_checked(popup.get_item_index(4), bool(_debug_flags["pip"]))
+	popup.set_item_checked(popup.get_item_index(5), bool(_debug_flags["interpolation"]))
+	popup.set_item_checked(popup.get_item_index(10), _env_style == "studio")
+	popup.set_item_checked(popup.get_item_index(11), _env_style == "white_cyc")
+	popup.set_item_checked(popup.get_item_index(12), _env_style == "minimal")
+
+
+func _on_debug_menu_id(id: int) -> void:
+	var popup := debug_menu_btn.get_popup() if debug_menu_btn != null else null
+	match id:
+		0: _toggle_debug_flag("collision_wireframe")
+		1: _toggle_debug_flag("contacts")
+		2: _toggle_debug_flag("gizmos")
+		3: _toggle_debug_flag("trajectory")
+		4: _toggle_debug_flag("pip")
+		5: _toggle_debug_flag("interpolation")
+		10: _set_env_style("studio")
+		11: _set_env_style("white_cyc")
+		12: _set_env_style("minimal")
+		20:
+			if lab_view != null and lab_view.has_method("focus_selected_or_workspace"):
+				lab_view.focus_selected_or_workspace()
+				_sync_cam_button("orbit")
+		21:
+			if lab_view != null and lab_view.has_method("reset_camera_view"):
+				lab_view.reset_camera_view()
+				_sync_cam_button("orbit")
+	if popup != null:
+		_sync_debug_menu_checks(popup)
+
+
+func _toggle_debug_flag(key: String, force_val = null) -> void:
+	var on := (not bool(_debug_flags.get(key, false))) if force_val == null else bool(force_val)
+	_debug_flags[key] = on
+	if key == "pip":
+		if pip_overlay != null and pip_overlay.has_method("set_active"):
+			pip_overlay.set_active(on)
+	elif lab_view != null and lab_view.has_method("set_debug_option"):
+		lab_view.set_debug_option(key, on)
+
+
+func _set_env_style(style: String) -> void:
+	_env_style = style
+	if lab_view != null and lab_view.has_method("set_environment_style"):
+		lab_view.set_environment_style(style)
+
+
+func _refresh_robots() -> void:
+	if robot_option == null or not Api.connected:
+		return
+	var r: Dictionary = await Api.get_json("/api/robots")
+	var list_v = r.get("robots", null)
+	if typeof(list_v) != TYPE_ARRAY:
+		return
+	_robot_profiles = list_v
+	var cur := str(r.get("current", "eai_a6"))
+	_robot_syncing = true
+	robot_option.clear()
+	var sel := 0
+	for i in _robot_profiles.size():
+		var item = _robot_profiles[i]
+		if typeof(item) != TYPE_DICTIONARY:
+			continue
+		var d: Dictionary = item
+		var pid := str(d.get("profile_id", ""))
+		var dof := int(d.get("dof", 6))
+		var short_name := pid.to_upper() if pid != "" else str(d.get("name", "Robot"))
+		robot_option.add_item("%s (%dDOF)" % [short_name, dof])
+		var idx := robot_option.item_count - 1
+		robot_option.set_item_metadata(idx, pid)
+		robot_option.set_item_tooltip(idx, str(d.get("name", pid)))
+		if pid == cur:
+			sel = idx
+	if robot_option.item_count > 0:
+		robot_option.selected = sel
+	_robot_syncing = false
+
+
+func _sync_robot_dropdown(profile_id: String) -> void:
+	if robot_option == null or profile_id == "":
+		return
+	_robot_syncing = true
+	for i in robot_option.item_count:
+		if str(robot_option.get_item_metadata(i)) == profile_id:
+			robot_option.selected = i
+			_robot_syncing = false
+			return
+	_robot_syncing = false
+
+
+func _on_robot_selected(idx: int) -> void:
+	if _robot_syncing or robot_option == null:
+		return
+	var pid := str(robot_option.get_item_metadata(idx))
+	if pid == "":
+		return
+	var cur := str((AppState.model.get("robot", {}) as Dictionary).get("profile_id", ""))
+	if pid == cur:
+		return
+	robot_option.disabled = true
+	var r: Dictionary = await Api.post_json("/api/robot/load", {"profile_id": pid})
+	robot_option.disabled = false
+	if not bool(r.get("ok", false)):
+		_sync_robot_dropdown(cur)
+		UiKit.notice(self, "切换机器人失败", str((r.get("error", {}) as Dictionary).get("message", "未知错误")))
+
+
+## 诊断截图模式辅助：支持通过环境变量一键激活调试层/PiP/白棚/网格机器人以完成视觉验收。
+func _apply_shot_debug_env() -> void:
+	var style_env := OS.get_environment("EAI_SHOT_STYLE").strip_edges()
+	if style_env != "":
+		_set_env_style(style_env)
+	var dbg_env := OS.get_environment("EAI_SHOT_DEBUG").strip_edges()
+	if dbg_env != "":
+		for tok in dbg_env.split(","):
+			var k := tok.strip_edges()
+			if _debug_flags.has(k):
+				_toggle_debug_flag(k, true)
+	if debug_menu_btn != null:
+		_sync_debug_menu_checks(debug_menu_btn.get_popup())
+	var rob_env := OS.get_environment("EAI_SHOT_ROBOT").strip_edges()
+	if rob_env != "":
+		var deadline := Time.get_ticks_msec() + 4000
+		while not Api.connected and Time.get_ticks_msec() < deadline:
+			await get_tree().process_frame
+		if Api.connected:
+			await Api.post_json("/api/robot/load", {"profile_id": rob_env})
+
+
+func _on_settings_changed(settings: Dictionary, from_live_update: bool) -> void:
+	if not from_live_update or lab_view == null:
+		return
+	if settings.has("low_end_mode") and lab_view.has_method("sync_low_end_mode"):
+		var preset: int = lab_view.sync_low_end_mode(bool(settings["low_end_mode"]), true)
+		if gi_option != null and preset >= 0 and preset < gi_option.item_count:
+			gi_option.selected = preset
+
+
+## 兜底拉取 DisplayModel（仅在 WS scene_model 漏包且 scene_revision 不匹配时触发）。
 func _refresh_display_model() -> void:
 	if _display_refreshing or lab_view == null:
 		return
@@ -816,26 +1020,17 @@ func _refresh_display_model() -> void:
 	_display_refreshing = false
 	if not r.has("display"):
 		return
-	AppState.model = r
-	AppState.scene = r.get("scene", {})
-	lab_view.build(r.get("display", {}), AppState.scene)
-	if header_scene != null:
-		header_scene.text = "场景 %s · %d 物体" % [str(AppState.scene.get("name", "—")),
-			int((AppState.scene.get("objects", []) as Array).size())]
+	var rev := int(r.get("scene_revision", (r.get("display", {}) as Dictionary).get("scene_revision", 0)))
+	AppState._on_scene_model(r, rev)
 
 
 func _on_state(state: Dictionary) -> void:
 	if lab_view != null and lab_view.has_method("apply_state") and not AppState.replay_active:
 		lab_view.apply_state(state)
-	# 场景被重建（增删物体/切换预设）时，后端不会主动推送新几何：
-	# 这里对比物体 id 集合，一旦变化就重新拉取 /api/robot/model 并重建显示网格，
-	# 避免已删除物体的网格残留在 3D 视图里。
-	var ids: Array[String] = []
-	for o in state.get("objects", []):
-		ids.append(str(o.get("id", "")))
-	var key := ",".join(ids)
-	if key != _last_object_ids:
-		_last_object_ids = key
+	# 按后端 scene_revision 单调版本号精确校验同步，彻底告别 objects[].id 猜测逻辑
+	var rev := int(state.get("scene_revision", 0))
+	if rev > 0 and rev != _local_scene_revision:
+		_local_scene_revision = rev
 		_refresh_display_model()
 	var sim_time := float(state.get("sim_time", 0.0))
 	var paused: bool = bool(state.get("paused", false))
@@ -867,15 +1062,22 @@ func _on_logs() -> void:
 func _on_replay_frame(frame: Dictionary) -> void:
 	if lab_view == null:
 		return
-	var pseudo := {
-		"bodies": frame.get("bodies", []),
-		"tcp": frame.get("tcp", {}),
-		"objects": frame.get("objects", []),
-	}
-	lab_view.apply_state(pseudo)
+	if lab_view.has_method("apply_replay_state"):
+		lab_view.apply_replay_state(frame)
+	else:
+		var pseudo := {
+			"bodies": frame.get("bodies", []),
+			"tcp": frame.get("tcp", {}),
+			"objects": frame.get("objects", []),
+		}
+		lab_view.apply_state(pseudo)
 
 
 func _on_connection(_connected: bool) -> void:
+	if robot_option != null:
+		robot_option.disabled = not _connected
+	if _connected:
+		_refresh_robots()
 	_sync_conn(true)
 
 
@@ -1243,6 +1445,14 @@ func _unhandled_key_input(event: InputEvent) -> void:
 		KEY_2: _set_cam("top")
 		KEY_3: _set_cam("free")
 		KEY_4: _set_cam("wrist")
+		KEY_0:
+			if lab_view != null and lab_view.has_method("reset_camera_view"):
+				lab_view.reset_camera_view()
+				_sync_cam_button("orbit")
+		KEY_F:
+			if lab_view != null and lab_view.has_method("focus_selected_or_workspace"):
+				lab_view.focus_selected_or_workspace()
+				_sync_cam_button("orbit")
 		KEY_G: _toggle_gripper()
 		KEY_SPACE: _toggle_pause()
 		KEY_R: _reset_sim()
@@ -1262,12 +1472,22 @@ func _unhandled_key_input(event: InputEvent) -> void:
 
 ## 一键演示：让机械臂做一段可见的关节运动，让新手立刻看到仿真在跑。
 func _demo_motion() -> void:
-	var poses: Array = [
-		[0.0, 0.9, 2.0, 0.0, 0.24, 0.0],
-		[0.55, 0.75, 1.85, 0.35, 0.45, 0.5],
-		[-0.55, 1.05, 2.1, -0.35, 0.15, -0.5],
-		[0.0, 0.9, 2.0, 0.0, 0.24, 0.0],
-	]
+	var dof := maxi(6, AppState.joints().size())
+	var poses: Array = []
+	if dof == 6:
+		poses = [
+			[0.0, 0.9, 2.0, 0.0, 0.24, 0.0],
+			[0.55, 0.75, 1.85, 0.35, 0.45, 0.5],
+			[-0.55, 1.05, 2.1, -0.35, 0.15, -0.5],
+			[0.0, 0.9, 2.0, 0.0, 0.24, 0.0],
+		]
+	else:
+		var base_q: Array = []
+		for j in AppState.joints():
+			base_q.append(float((j as Dictionary).get("pos", 0.0)))
+		var p1 := base_q.duplicate(); p1[0] = 0.55
+		var p2 := base_q.duplicate(); p2[0] = -0.55
+		poses = [base_q, p1, p2, base_q]
 	for q in poses:
 		Api.cmd("robot.move_j", {"q": q, "speed": 1.6})
 		await get_tree().create_timer(1.5).timeout
@@ -1288,13 +1508,14 @@ func _show_welcome() -> void:
 
 func _show_help() -> void:
 	UiKit.notice(self, "快捷键与操作说明", "\n".join([
-		"视角：1 第三人称环绕 · 2 俯视 · 3 自由 · 4 腕部第一人称",
-		"鼠标：右键拖动旋转（自由视角下为转向）· 滚轮缩放",
+		"视角：1 第三人称环绕 · 2 俯视 · 3 自由 · 4 腕部第一人称 · F 聚焦 · 0 复位视角",
+		"鼠标：右键拖动旋转 · 中键/Shift+右键平移 · 滚轮缩放",
+		"3D 交互：左键点击拾取物体 · Alt+左键拖动物体到桌面任意位置（零重编译热更新）",
 		"机械臂：方向键 = 末端 x/y 点动 10 mm · PageUp/PageDown = z 点动 10 mm",
 		"         [ ] = J1 点动 ±2° · G = 夹爪开合",
 		"仿真：空格 = 暂停/恢复 · R = 重置",
-		"", "所有快捷键在 GodotClient/main.gd 的 _unhandled_key_input 中定义（当前版本不支持界面内改键）。",
-	]), "知道了", Vector2i(560, 300))
+		"", "在输入框中编辑文字和数值时，机械臂快捷键会暂停响应。",
+	]), "知道了", Vector2i(600, 320))
 
 
 func _toggle_gripper() -> void:

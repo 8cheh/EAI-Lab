@@ -13,6 +13,10 @@ signal medal_received(entry: Dictionary)
 signal flow_event_received(entry: Dictionary)
 signal ide_output_received(entry: Dictionary)
 signal hello_received(payload: Dictionary)
+signal scene_model_received(model: Dictionary, revision: int)
+signal debug_received(payload: Dictionary)
+signal settings_received(settings: Dictionary)
+signal subscribe_acked(subscription: Dictionary)
 signal request_finished(path: String, ok: bool, data: Dictionary)
 
 const DEFAULT_HOST := "127.0.0.1"
@@ -31,10 +35,17 @@ var ws_url: String:
 
 var connected: bool = false
 var protocol_version: String = ""
+var protocol_v2: bool = false
 var server_version: String = ""
 var last_error: String = ""
 var state_count: int = 0
 var last_state_time: float = 0.0
+var dynamic_bodies_only: bool = true
+var debug_subscription: Dictionary = {
+	"contacts": false,
+	"frames": false,
+	"trajectory": true,
+}
 
 var _ws: WebSocketPeer = null
 var _reconnect_wait: float = 0.0
@@ -130,11 +141,31 @@ func _handle_packet(text: String) -> void:
 	match mtype:
 		"hello":
 			protocol_version = str(data.get("v", ""))
+			protocol_v2 = bool(data.get("protocol_v2", false))
 			server_version = str(data.get("server", ""))
 			_hello_payload = data
 			last_error = ""
 			_set_connected(true)
 			hello_received.emit(data)
+			if protocol_v2:
+				send_subscribe()
+		"scene_model":
+			var mdata = data.get("data", {})
+			if typeof(mdata) == TYPE_DICTIONARY:
+				var rev := int(data.get("revision", (mdata as Dictionary).get("scene_revision", 0)))
+				scene_model_received.emit(mdata, rev)
+		"debug":
+			var ddata = data.get("data", {})
+			if typeof(ddata) == TYPE_DICTIONARY:
+				debug_received.emit(ddata)
+		"settings":
+			var sdata = data.get("data", {})
+			if typeof(sdata) == TYPE_DICTIONARY:
+				settings_received.emit(sdata)
+		"subscribe_ack":
+			var sub = data.get("subscription", {})
+			if typeof(sub) == TYPE_DICTIONARY:
+				subscribe_acked.emit(sub)
 		"state":
 			state_count += 1
 			last_state_time = Time.get_ticks_msec() / 1000.0
@@ -246,6 +277,22 @@ func _request(method: String, path: String, body: Dictionary) -> Dictionary:
 func ping() -> void:
 	if _ws != null and _ws.get_ready_state() == WebSocketPeer.STATE_OPEN:
 		_ws.send_text(JSON.stringify({"type": "ping", "id": 0}))
+
+## 向后端 v2 WebSocket 下发订阅选项（dynamic_bodies_only 与按需物理调试流）。
+func send_subscribe(debug_cfg: Dictionary = {}, dyn_only = null) -> void:
+	if not debug_cfg.is_empty():
+		for k in debug_cfg.keys():
+			debug_subscription[k] = bool(debug_cfg[k])
+	if dyn_only != null:
+		dynamic_bodies_only = bool(dyn_only)
+	if _ws == null or _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
+		return
+	var payload := {
+		"type": "subscribe",
+		"dynamic_bodies_only": dynamic_bodies_only,
+		"debug": debug_subscription.duplicate(),
+	}
+	_ws.send_text(JSON.stringify(payload))
 
 func reconnect_now() -> void:
 	last_error = ""

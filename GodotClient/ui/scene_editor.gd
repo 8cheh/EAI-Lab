@@ -46,8 +46,22 @@ func _ready() -> void:
 	_build()
 	_rebuild_rows()
 	Api.connection_changed.connect(_on_connection)
+	AppState.scene_changed.connect(_on_external_scene_changed)
+	AppState.object_selected.connect(_on_external_object_selected)
 	await _load_presets()
 	await _refresh_scene(false)
+
+
+func _on_external_scene_changed(sc: Dictionary) -> void:
+	if not sc.is_empty() and not _busy:
+		_apply_scene(sc)
+
+
+func _on_external_object_selected(oid: String) -> void:
+	if oid == _sel_id:
+		return
+	if oid == "" or not _find(oid).is_empty():
+		_select(oid, false)
 
 
 ## 后端重启/断线重连后自动补一次读取，避免界面停在「无法连接后端」。
@@ -404,7 +418,7 @@ func _rebuild_rows() -> void:
 		rows_grid.add_child(ops)
 
 
-func _select(oid: String) -> void:
+func _select(oid: String, notify_app: bool = true) -> void:
 	_sel_id = oid
 	var obj := _find(oid)
 	if not obj.is_empty():
@@ -414,6 +428,8 @@ func _select(oid: String) -> void:
 			move_y.text = "%.0f" % (float(pos[1]) * 1000.0)
 	_sync_selection_label()
 	_rebuild_rows()
+	if notify_app:
+		AppState.select_object(oid)
 
 
 func _sync_selection_label() -> void:
