@@ -20,7 +20,7 @@ from app.data.db import Database  # noqa: E402
 from app.flows.engine import FlowEngine  # noqa: E402
 from app.kinematics.kinematics import Kinematics  # noqa: E402
 from app.lab import LabError, Laboratory  # noqa: E402
-from app.planning.planning import PlanningError, plan_joint  # noqa: E402
+from app.planning.planning import PlanningError, plan_cartesian, plan_joint  # noqa: E402
 from app.replay.store import ReplayStore  # noqa: E402
 from app.simulation.engine import SimulationEngine  # noqa: E402
 from app.simulation.scene import SceneSpec, build_preset  # noqa: E402
@@ -81,6 +81,27 @@ def test_plan_joint_validates_speed_and_checks_per_joint_limits() -> None:
     q1[4] += 0.2
     traj = plan_joint(HOME_QPOS, q1, speed_scale=1.0)
     assert traj.warnings == []
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, float("nan"), float("inf")])
+def test_cartesian_rejects_invalid_speed_and_step(value: float) -> None:
+    for field, code in [("max_linear_speed", "invalid_speed"), ("step_m", "invalid_step")]:
+        with pytest.raises(PlanningError) as err:
+            plan_cartesian(None, HOME_QPOS, [0.3, 0, 0.2], **{field: value})
+        assert err.value.code == code
+
+
+def test_cartesian_validates_quaternion_without_mutating_input() -> None:
+    sim = Simulator(build_preset("basic"), realtime=False)
+    kin = Kinematics(sim.model)
+    pos, _ = kin.fk(HOME_QPOS)
+    with pytest.raises(PlanningError) as err:
+        plan_cartesian(kin, HOME_QPOS, pos, target_quat=np.zeros(4))
+    assert err.value.code == "invalid_orientation"
+    quat = np.array(kin.fk_full(HOME_QPOS)["quat"]) * 2
+    original = quat.copy()
+    plan_cartesian(kin, HOME_QPOS, pos, target_quat=quat)
+    np.testing.assert_array_equal(quat, original)
 
 
 def test_script_runner_single_done_unique_path_and_frozen_elapsed() -> None:

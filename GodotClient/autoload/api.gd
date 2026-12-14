@@ -7,6 +7,8 @@ extends Node
 ## 所有数据都来自后端真实仿真，界面不自行编造。
 
 signal connection_changed(connected: bool)
+## 各页共用的中断信号，在发出停止、回位或重置命令前取消客户端排队动作。
+signal motion_interrupted
 signal state_received(state: Dictionary)
 signal log_received(entry: Dictionary)
 signal medal_received(entry: Dictionary)
@@ -119,6 +121,8 @@ func _set_connected(value: bool) -> void:
 	if connected == value:
 		return
 	connected = value
+	if not connected:
+		motion_interrupted.emit()
 	connection_changed.emit(connected)
 
 func _handle_packet(text: String) -> void:
@@ -171,6 +175,8 @@ func _handle_packet(text: String) -> void:
 
 ## 通过 WebSocket 发送命令；回调收到完整 response 字典。
 func cmd(name: String, args: Dictionary, callback: Callable = Callable()) -> void:
+	if name in ["robot.stop", "robot.home", "sim.reset"]:
+		motion_interrupted.emit()
 	if _ws == null or _ws.get_ready_state() != WebSocketPeer.STATE_OPEN:
 		last_error = "后端未连接，无法执行命令"
 		if callback.is_valid():
@@ -253,4 +259,6 @@ func reconnect_now() -> void:
 	if _ws != null:
 		_ws.close()
 		_ws = null
+	_set_connected(false)
+	_fail_pending("正在重新连接，旧命令已取消")
 	_connect_ws()

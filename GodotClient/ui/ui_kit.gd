@@ -5,10 +5,6 @@ extends RefCounted
 ## 全部标签页；本文件的工厂函数还会把同一份 Theme 挂到自己创建的控件上，并对
 ## 「主按钮 / 卡片 / 分节标题 / 数值输入」等变体补偿逐实例样式，保证任何页面的外观一致。
 ##
-## 配色：深蓝灰工程风格 —— 背景 #0f141b、卡片 #141b24、描边 #263140、
-## 主色青绿 #27c08a、次色蓝 #4c8dff、警告 #f2b544、错误 #ff5c6b、
-## 正文 #e6ebf2、次要文字 #8b98a8。
-##
 ## 用法：const UiKit = preload("res://ui/ui_kit.gd")
 
 # ================================================================== 调色板
@@ -26,8 +22,8 @@ const BORDER_STRONG := Color("#2e4057") # 控件描边
 const ACCENT := Color("#3b82f6")        # 次色蓝：辅助强调 / 普通操作
 const ACCENT_GREEN := Color("#10b981")  # 主色青绿：主按钮 / 选中 / 成功
 const TEXT := Color("#eef3f9")          # 正文
-const TEXT_DIM := Color("#8b9db4")      # 次要文字
-const TEXT_MUTED := Color("#5c6d82")    # 禁用 / 极弱文字
+const TEXT_DIM := Color("#afc1d6")      # 次要文字
+const TEXT_MUTED := Color("#879bb4")    # 禁用 / 极弱文字
 const WARN := Color("#f59e0b")
 const ERROR := Color("#f43f5e")
 
@@ -556,20 +552,16 @@ static func _focus_field_style(bg: Color, radius: int, pad: Vector4) -> StyleBox
 static func _card_style(padding: int) -> StyleBoxFlat:
 	var sb := _style(BG_CARD, BORDER, RADIUS_CARD, 1,
 		Vector4(padding, padding, padding, padding))
-	sb.shadow_color = Color(0, 0, 0, 0.42)
-	sb.shadow_size = 8
-	sb.shadow_offset = Vector2(0, 3)
+	sb.shadow_color = Color(0, 0, 0, 0.2)
+	sb.shadow_size = 3
+	sb.shadow_offset = Vector2(0, 1)
 	return sb
 
 
 ## 主按钮（传了颜色参数）：半透明同色底 + 同色描边 + 亮字。
 static func _tint_style(base: Color, bg_alpha: float, border_alpha: float) -> StyleBoxFlat:
-	var sb := _style(_alpha(base, bg_alpha), _alpha(base, border_alpha), RADIUS_BTN, 1,
+	return _style(_alpha(base, bg_alpha), _alpha(base, border_alpha), RADIUS_BTN, 1,
 		Vector4(13, 5, 13, 5))
-	sb.shadow_color = _alpha(base, 0.22)
-	sb.shadow_size = 5
-	sb.shadow_offset = Vector2(0, 1)
-	return sb
 
 
 static func _tint_text(base: Color, amount: float) -> Color:

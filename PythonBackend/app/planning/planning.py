@@ -139,14 +139,22 @@ def plan_cartesian(
 
     IK 在某采样点失败时抛出 PlanningError（含失败点位置），整条轨迹作废。
     """
-    from ..simulation.simulator import euler_xyz_to_quat, quat_to_euler_xyz
+    from ..simulation.simulator import euler_xyz_to_quat
+
+    if not math.isfinite(max_linear_speed) or max_linear_speed <= 0:
+        raise PlanningError("末端速度必须是大于 0 的有限数", code="invalid_speed")
+    if not math.isfinite(step_m) or step_m <= 0:
+        raise PlanningError("采样间距必须是大于 0 的有限数", code="invalid_step")
 
     q0 = np.asarray(q_start, dtype=np.float64).reshape(6)
     start_pos, start_mat = kin.fk(q0)
     target_pos = np.asarray(target_pos, dtype=np.float64).reshape(3)
     if target_quat is not None:
         q_target = np.asarray(target_quat, dtype=np.float64).reshape(4)
-        q_target /= np.linalg.norm(q_target)
+        norm = float(np.linalg.norm(q_target))
+        if not math.isfinite(norm) or norm < 1e-6:
+            raise PlanningError("目标姿态四元数无效", code="invalid_orientation")
+        q_target = q_target / norm
     elif target_euler is not None:
         te = np.asarray(target_euler, dtype=np.float64).reshape(3)
         q_target = euler_xyz_to_quat(float(te[0]), float(te[1]), float(te[2]))

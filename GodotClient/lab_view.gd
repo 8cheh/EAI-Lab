@@ -76,10 +76,10 @@ var body_specs: Array = []
 var camera: Camera3D
 var wrist_cam: Camera3D
 var cam_mode: String = "orbit"
-var orbit_target := Vector3(0.30, 0.26, 0.0)   # Godot 坐标
+var orbit_target := Vector3(0.30, 0.21, 0.0)   # Godot 坐标
 var orbit_yaw: float = 2.32
-var orbit_pitch: float = 0.36
-var orbit_distance: float = 1.78
+var orbit_pitch: float = 0.46
+var orbit_distance: float = 1.24
 var _top_height: float = 1.55
 var free_speed: float = 1.2
 var _dragging := false

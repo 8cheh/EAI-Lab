@@ -20,11 +20,29 @@ var keep_orientation: CheckBox
 var gripper_spin: SpinBox
 var _applying := false
 var live_check: CheckBox
+var apply_btn: Button
+var mode_hint: Label
 var _live_enabled := true
 var _live_pending: int = -1
 var _live_timer := 0.0
-var _user_hold_joint: int = -1
-var _user_hold_until: int = 0
+var _held_until: Dictionary = {}
+var _loading_model := false
+var _manual_dirty := false
+var _edit_revision := 0
+
+func _cancel_pending() -> void:
+	_live_pending = -1
+	_live_timer = 0.0
+	_held_until.clear()
+	_manual_dirty = false
+	_edit_revision += 1
+
+func _set_live(on: bool) -> void:
+	_live_enabled = on
+	apply_btn.visible = not on
+	mode_hint.text = "调整后立即执行" if on else "编辑目标后点击应用"
+	# 开启实时模式时不发送先前暂存的手动目标。
+	_sync_from_state()
 
 func _process(delta: float) -> void:
 	# 实时拖动：把滑块目标以 ~7 Hz 的频率发给后端，避免每个像素都规划一条轨迹
@@ -44,11 +62,14 @@ func _process(delta: float) -> void:
 	Api.cmd("robot.move_j", {"q": q, "speed": 2.5})
 
 func _queue_live(index: int) -> void:
-	if _live_enabled and not _applying:
+	if _loading_model:
+		return
+	_edit_revision += 1
+	if _live_enabled:
 		_live_pending = index
-		# 拖动期间（以及停止拖动后 1.5 s 内）不要被 state 同步拽回旧角度
-		_user_hold_joint = index
-		_user_hold_until = Time.get_ticks_msec() + 1500
+		_held_until[index] = Time.get_ticks_msec() + 1500
+	else:
+		_manual_dirty = true
 
 func _run_drag_diag() -> void:
 	var mode := OS.get_environment("EAI_DRAG_TEST")
@@ -76,6 +97,7 @@ func _ready() -> void:
 	_build()
 	AppState.state_changed.connect(_on_state)
 	AppState.model_changed.connect(_on_model)
+	Api.motion_interrupted.connect(_cancel_pending)
 	_on_state(AppState.state)
 	# 若 hello 在本页创建之前就已到达，补一次模型数据（限位/范围来自后端）。
 	if not AppState.model.is_empty():
@@ -96,26 +118,32 @@ func _build() -> void:
 
 	# ---- 关节控制
 	var joints_box := VBoxContainer.new()
-	joints_box.add_theme_constant_override("separation", 2)
-	var jp := UiKit.panel(joints_box)
-	root.add_child(UiKit.section("关节空间控制"))
-	# 修复：该面板之前只创建未挂到界面树，导致整块关节滑块/读数消失。
-	root.add_child(jp)
+	joints_box.add_theme_constant_override("separation", 10)
+	root.add_child(UiKit.panel(joints_box, 14))
+	var joint_title := UiKit.bold("关节控制", 16, UiKit.TEXT)
+	joint_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	live_check = CheckBox.new()
+	live_check.text = "实时控制"
+	live_check.tooltip_text = "勾选后，拖动或输入角度会直接控制机械臂。关闭后可以一次设置多个关节。"
+	live_check.button_pressed = true
+	live_check.toggled.connect(_set_live)
+	mode_hint = UiKit.label("调整后立即执行", 12, UiKit.TEXT_DIM)
+	joints_box.add_child(UiKit.hbox([joint_title, live_check, mode_hint], 10))
 	var grid := GridContainer.new()
 	grid.columns = 5
-	grid.add_theme_constant_override("h_separation", 8)
-	grid.add_theme_constant_override("v_separation", 4)
+	grid.add_theme_constant_override("h_separation", 14)
+	grid.add_theme_constant_override("v_separation", 7)
 	joints_box.add_child(grid)
 	grid.add_child(UiKit.label("关节", 12, UiKit.TEXT_DIM))
 	grid.add_child(UiKit.label("目标角度", 12, UiKit.TEXT_DIM))
-	grid.add_child(UiKit.label("滑块", 12, UiKit.TEXT_DIM))
-	grid.add_child(UiKit.label("当前角/速度", 12, UiKit.TEXT_DIM))
-	grid.add_child(UiKit.label("限位", 12, UiKit.TEXT_DIM))
+	grid.add_child(UiKit.label("拖动调节", 12, UiKit.TEXT_DIM))
+	grid.add_child(UiKit.label("当前角度 / 角速度", 12, UiKit.TEXT_DIM))
+	grid.add_child(UiKit.label("角度范围", 12, UiKit.TEXT_DIM))
 	for i in 6:
-		var name_label := UiKit.label("J%d" % (i + 1), 13)
+		var name_label := UiKit.bold("J%d" % (i + 1), 14, UiKit.TEXT)
 		name_label.custom_minimum_size = Vector2(30, 0)
 		grid.add_child(name_label)
-		var spin := UiKit.spin(0.0, -180.0, 180.0, 1.0, "°")
+		var spin := UiKit.spin(0.0, -180.0, 180.0, 0.5, "°")
 		spin.custom_minimum_size = Vector2(96, 28)
 		grid.add_child(spin)
 		var slider := HSlider.new()
@@ -131,73 +159,71 @@ func _build() -> void:
 		spin.value_changed.connect(func(v: float):
 			slider.set_value_no_signal(v)
 			_queue_live(i))
-		var ro := UiKit.mono("—", 12, UiKit.TEXT_DIM)
-		ro.custom_minimum_size = Vector2(120, 0)
+		var ro := UiKit.mono("—", 13, UiKit.TEXT)
+		ro.custom_minimum_size = Vector2(150, 0)
 		grid.add_child(ro)
-		var lim := UiKit.mono("±180°", 11, UiKit.TEXT_DIM)
+		var lim := UiKit.mono("±180°", 12, UiKit.TEXT_DIM)
 		grid.add_child(lim)
 		joint_sliders.append(slider)
 		joint_spins.append(spin)
 		joint_readouts.append(ro)
 		joint_limits.append(lim)
 
-	var jbuttons := UiKit.hbox([
-		UiKit.button("应用全部关节", _apply_all),
-		UiKit.button("读取当前角度", _sync_from_state, UiKit.ACCENT_GREEN),
-		UiKit.button("回初始位姿", func(): Api.cmd("robot.home", {}), UiKit.ACCENT_GREEN),
-		UiKit.button("停止运动", func(): Api.cmd("robot.stop", {}), UiKit.WARN),
-	])
-	joints_box.add_child(UiKit.spacer(4))
-	joints_box.add_child(jbuttons)
-	live_check = CheckBox.new()
-	live_check.text = "实时拖动：拖滑块就直接驱动机械臂（无需点“应用”）"
-	live_check.button_pressed = true
-	live_check.toggled.connect(func(on: bool): _live_enabled = on)
-	joints_box.add_child(live_check)
-	joints_box.add_child(UiKit.dim("提示：滑块改的是目标角；勾选实时拖动后约 0.15 s 内机械臂会跟过去。点“应用全部关节”可一次给六个关节设定目标。"))
+	apply_btn = UiKit.button("应用全部关节", _apply_all, UiKit.ACCENT_GREEN)
+	apply_btn.hide()
+	var read_btn := UiKit.button("读取当前角度", _sync_from_state)
+	read_btn.tooltip_text = "放弃未应用的目标，重新读取关节角度"
+	joints_box.add_child(UiKit.hbox([apply_btn, read_btn,
+		UiKit.button("回初始位姿", func(): Api.cmd("robot.home", {}))], 8))
 
 	# ---- 夹爪 & 仿真
-	root.add_child(UiKit.section("夹爪与仿真控制"))
 	var grip_row := HBoxContainer.new()
 	grip_row.add_theme_constant_override("separation", 8)
-	grip_row.add_child(UiKit.button("张开夹爪", func(): Api.cmd("robot.gripper", {"action": "open"})))
-	grip_row.add_child(UiKit.button("闭合夹爪", func(): Api.cmd("robot.gripper", {"action": "close"})))
+	grip_row.add_child(UiKit.bold("夹爪", 14, UiKit.TEXT))
+	grip_row.add_child(UiKit.button("张开", func(): Api.cmd("robot.gripper", {"action": "open"})))
+	grip_row.add_child(UiKit.button("闭合", func(): Api.cmd("robot.gripper", {"action": "close"})))
+	var grip_space := Control.new()
+	grip_space.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	grip_row.add_child(grip_space)
 	gripper_spin = UiKit.spin(30.0, 0.0, 56.0, 1.0, " mm")
 	grip_row.add_child(gripper_spin)
 	grip_row.add_child(UiKit.button("设置开口", func(): Api.cmd("robot.gripper",
 		{"opening_m": gripper_spin.value / 1000.0}), UiKit.ACCENT_GREEN))
-	root.add_child(UiKit.panel(grip_row))
 
 	var sim_row := HBoxContainer.new()
 	sim_row.add_theme_constant_override("separation", 8)
-	sim_row.add_child(UiKit.button("暂停/恢复", _toggle_pause, UiKit.WARN))
-	sim_row.add_child(UiKit.button("单步", func(): Api.cmd("sim.step", {"n": 1})))
+	sim_row.add_child(UiKit.bold("仿真", 14, UiKit.TEXT))
+	sim_row.add_child(UiKit.button("前进一步", func(): Api.cmd("sim.step", {"n": 1})))
 	sim_row.add_child(UiKit.button("重置仿真", func(): Api.cmd("sim.reset", {}), UiKit.ERROR))
-	root.add_child(UiKit.panel(sim_row))
+	root.add_child(UiKit.panel(UiKit.vbox([grip_row, UiKit.separator(), sim_row], 8), 14))
 
 	# ---- 笛卡尔控制
-	root.add_child(UiKit.section("笛卡尔空间控制（末端位置单位 mm，姿态单位度）"))
 	var cart_box := VBoxContainer.new()
-	cart_box.add_theme_constant_override("separation", 4)
+	cart_box.add_theme_constant_override("separation", 10)
+	var cart_title := UiKit.bold("末端控制", 16, UiKit.TEXT)
+	cart_title.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	keep_orientation = CheckBox.new()
+	keep_orientation.text = "保持当前姿态"
+	keep_orientation.button_pressed = true
+	cart_box.add_child(UiKit.hbox([cart_title, keep_orientation]))
 	for key in ["x", "y", "z", "roll", "pitch", "yaw"]:
 		var e := UiKit.line_edit("0", key)
 		e.custom_minimum_size = Vector2(90, 28)
+		e.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		cart_inputs[key] = e
 	var r1 := UiKit.hbox([UiKit.label("X"), cart_inputs["x"], UiKit.label("Y"), cart_inputs["y"],
-		UiKit.label("Z"), cart_inputs["z"]])
+		UiKit.label("Z"), cart_inputs["z"], UiKit.label("mm", 13, UiKit.TEXT_DIM)], 10)
 	var r2 := UiKit.hbox([UiKit.label("Roll"), cart_inputs["roll"], UiKit.label("Pitch"),
-		cart_inputs["pitch"], UiKit.label("Yaw"), cart_inputs["yaw"]])
+		cart_inputs["pitch"], UiKit.label("Yaw"), cart_inputs["yaw"], UiKit.label("°")], 10)
 	cart_box.add_child(r1)
 	cart_box.add_child(r2)
-	keep_orientation = CheckBox.new()
-	keep_orientation.text = "保持当前末端姿态（只给位置约束）"
-	keep_orientation.button_pressed = true
-	cart_box.add_child(keep_orientation)
+	r2.hide()
+	keep_orientation.toggled.connect(func(keep: bool): r2.visible = not keep)
 	cart_box.add_child(UiKit.hbox([
-		UiKit.button("执行末端运动", _apply_cartesian),
-		UiKit.button("读取当前位姿", _sync_cart_from_state, UiKit.ACCENT_GREEN),
+		UiKit.button("执行末端运动", _apply_cartesian, UiKit.ACCENT_GREEN),
+		UiKit.button("读取当前位姿", _sync_cart_from_state),
 	]))
-	root.add_child(UiKit.panel(cart_box))
+	root.add_child(UiKit.panel(cart_box, 14))
 
 	# ---- 实时状态（2×2 指标卡片）
 	root.add_child(UiKit.section("实时状态"))
@@ -235,12 +261,14 @@ func _scroll_to_scene() -> void:
 			page_scroll.scroll_vertical = 1_000_000
 
 func _on_model(model: Dictionary) -> void:
+	_loading_model = true
 	var robot: Dictionary = model.get("robot", {})
 	var joints: Array = robot.get("joints", [])
 	for i in min(6, joints.size()):
 		var j: Dictionary = joints[i]
-		var lo: float = rad_to_deg(float(j.get("min_rad", -PI)))
-		var hi: float = rad_to_deg(float(j.get("max_rad", PI)))
+		# Range 从 min_value 开始按步长取整。消除弧度截断导致的微小偏移和负零。
+		var lo := snappedf(rad_to_deg(float(j.get("min_rad", -PI))), 0.001)
+		var hi := snappedf(rad_to_deg(float(j.get("max_rad", PI))), 0.001)
 		joint_sliders[i].min_value = lo
 		joint_sliders[i].max_value = hi
 		joint_spins[i].min_value = lo
@@ -248,6 +276,7 @@ func _on_model(model: Dictionary) -> void:
 		# 修复：限位文字原来固定写「±180°」，与模型真实限位（如 J2 -160°~85°）不符。
 		if i < joint_limits.size():
 			joint_limits[i].text = "%d~%d°" % [int(round(lo)), int(round(hi))]
+	_loading_model = false
 	_sync_from_state()
 
 func _on_state(state: Dictionary) -> void:
@@ -265,8 +294,8 @@ func _on_state(state: Dictionary) -> void:
 			vel = 0.0
 		joint_readouts[i].text = "%7.1f° / %6.1f°/s" % [deg, vel]
 		# 用户正在拖动某个关节时，不要用后端状态把滑块/输入框拽回去（否则会“归位”）。
-		var held: bool = (i == _user_hold_joint and Time.get_ticks_msec() < _user_hold_until)
-		if not _applying and not held:
+		var held := Time.get_ticks_msec() < int(_held_until.get(i, 0))
+		if not _applying and not _manual_dirty and not held and not joint_spins[i].get_line_edit().has_focus():
 			joint_spins[i].set_value_no_signal(deg)
 			joint_sliders[i].set_value_no_signal(deg)
 	var tcp: Dictionary = state.get("tcp", {})
@@ -301,6 +330,7 @@ func _on_state(state: Dictionary) -> void:
 		collision_label.add_theme_color_override("font_color", UiKit.WARN)
 
 func _sync_from_state() -> void:
+	_cancel_pending()
 	var js: Array = AppState.joints()  # 纯访问器，循环外取一次即可
 	for i in min(6, joint_spins.size()):
 		if i < js.size():
@@ -322,12 +352,18 @@ func _sync_cart_from_state() -> void:
 	cart_inputs["yaw"].text = "%.1f" % rad_to_deg(float(e[2]))
 
 func _apply_all() -> void:
+	if _applying:
+		return
+	_live_pending = -1
+	var revision := _edit_revision
 	_applying = true
 	var q: Array = []
 	for i in 6:
 		q.append(deg_to_rad(joint_spins[i].value))
 	var r: Dictionary = await Api.post_json("/api/robot/joints", {"q": q, "speed": 0.8})
 	_applying = false
+	if revision == _edit_revision and bool(r.get("ok", false)):
+		_manual_dirty = false
 	_show_result(r)
 
 func _apply_cartesian() -> void:
@@ -364,7 +400,3 @@ func _show_result(r: Dictionary) -> void:
 	push_warning(str(err.get("message", "操作失败")))
 	UiKit.notice(self, "操作失败",
 		"%s\n\n错误码：%s" % [str(err.get("message", "")), str(err.get("code", ""))])
-
-func _toggle_pause() -> void:
-	var paused: bool = bool(AppState.state.get("paused", false))
-	Api.cmd("sim.pause", {"paused": not paused})
