@@ -62,7 +62,7 @@
 
 | 文件 | 职责 | 关键点 |
 | --- | --- | --- |
-| `app\api\server.py` | FastAPI 应用与全部 REST/WS | `create_app(lab)`；启动时挂 5 组监听器（状态→`state`、日志→`log`、勋章→`medal`、节点→`flow`、IDE 输出→`ide_output`）；CORS 允许全部来源（默认只监听回环）；`LabError` 统一异常处理器；`_dispatch()` 实现 WebSocket 上的等价命令；`_ok/_err` 负责响应包装 |
+| `app\api\server.py` | FastAPI 应用与全部 REST/WS | `create_app(lab)`；启动时挂 5 组监听器（状态→`state`、日志→`log`、勋章→`medal`、节点→`flow`、IDE 输出→`ide_output`）；CORS 只允许本机来源白名单（`SETTINGS.cors_origins` + `localhost`/`127.0.0.1` 任意端口；服务只监听回环）；`LabError` 统一异常处理器；`_dispatch()` 实现 WebSocket 上的等价命令；`_ok/_err` 负责响应包装 |
 | `app\api\script_runner.py` | 用户脚本执行 | `subprocess.Popen([sys.executable, "-u", 脚本])`；`cwd=后端根`、`PYTHONPATH` 注入、`EAI_SERVER` 注入；stdout/stderr 各一个读线程逐行回传；超时 `terminate()` → 1.5 s 后 `kill()`；状态机 `idle/running/done/stopped/timeout/failed` |
 
 ### 2.3 仿真域（MuJoCo 唯一物理权威）

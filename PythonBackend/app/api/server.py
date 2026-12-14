@@ -51,57 +51,88 @@ def _ok(result: Any = None) -> dict[str, Any]:
 
 # --------------------------------------------------------------- WebSocket
 class WSHub:
-    """向所有已连接前端广播消息（线程安全）。"""
+    """向所有已连接前端广播消息（线程安全）。
+
+    - 事件消息（log/medal/flow/ide_output）进入有界队列，不会被状态帧挤掉；
+    - 状态帧只保留最新一帧（合并），高频推送时旧帧直接被覆盖；
+    - 每个客户端并发发送并带超时，慢客户端会被断开而不拖住其他客户端。
+    """
+
+    EVENT_QUEUE_SIZE = 1024
+    SEND_TIMEOUT = 2.0
 
     def __init__(self) -> None:
         self.clients: set[WebSocket] = set()
         self.loop: asyncio.AbstractEventLoop | None = None
         self._queue: asyncio.Queue[dict[str, Any]] | None = None
+        self._latest_state: dict[str, Any] | None = None
+        self._wake: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._lock = threading.Lock()
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
-        self._queue = asyncio.Queue(maxsize=64)
+        self._queue = asyncio.Queue(maxsize=self.EVENT_QUEUE_SIZE)
+        self._latest_state = None
+        self._wake = asyncio.Event()
         self._task = loop.create_task(self._drain())
 
-    async def _drain(self) -> None:
-        assert self._queue is not None
-        while True:
-            msg = await self._queue.get()
-            if not self.clients:
-                continue
-            dead = []
-            text = json.dumps(msg, ensure_ascii=False, default=str)
-            for ws in list(self.clients):
-                try:
-                    send_lock = getattr(ws, "_eai_send_lock", None)
-                    if send_lock is not None:
-                        async with send_lock:
-                            await ws.send_text(text)
-                    else:
-                        await ws.send_text(text)
-                except Exception:
-                    dead.append(ws)
-            for ws in dead:
-                self.clients.discard(ws)
-
-    def _enqueue(self, msg: dict[str, Any], droppable: bool) -> None:
-        if self._queue is None:
-            return
+    async def _send_one(self, ws: WebSocket, text: str) -> bool:
+        async def _do() -> None:
+            send_lock = getattr(ws, "_eai_send_lock", None)
+            if send_lock is not None:
+                async with send_lock:
+                    await ws.send_text(text)
+            else:
+                await ws.send_text(text)
         try:
-            self._queue.put_nowait(msg)
-        except asyncio.QueueFull:
-            if not droppable:
-                # 丢弃一条最旧的状态帧再放入
+            await asyncio.wait_for(_do(), timeout=self.SEND_TIMEOUT)
+            return True
+        except Exception:
+            return False
+
+    async def _deliver(self, msg: dict[str, Any]) -> None:
+        clients = list(self.clients)
+        if not clients:
+            return
+        text = json.dumps(msg, ensure_ascii=False, default=str)
+        results = await asyncio.gather(*(self._send_one(ws, text) for ws in clients))
+        for ws, ok in zip(clients, results):
+            if not ok:
+                self.clients.discard(ws)
                 try:
-                    self._queue.get_nowait()
+                    await ws.close()
                 except Exception:
                     pass
+
+    async def _drain(self) -> None:
+        assert self._queue is not None and self._wake is not None
+        while True:
+            await self._wake.wait()
+            self._wake.clear()
+            while self._queue is not None and not self._queue.empty():
+                await self._deliver(self._queue.get_nowait())
+            state, self._latest_state = self._latest_state, None
+            if state is not None:
+                await self._deliver(state)
+
+    def _enqueue(self, msg: dict[str, Any], droppable: bool) -> None:
+        if self._queue is None or self._wake is None:
+            return
+        if droppable:
+            self._latest_state = msg
+        else:
+            try:
+                self._queue.put_nowait(msg)
+            except asyncio.QueueFull:
+                # 事件队列满说明客户端长期卡死；丢最旧事件并记录，保证新事件可达
                 try:
+                    self._queue.get_nowait()
                     self._queue.put_nowait(msg)
                 except Exception:
                     pass
+                logger.warning("WebSocket 事件队列已满，丢弃最旧事件")
+        self._wake.set()
 
     def broadcast(self, msg: dict[str, Any], *, droppable: bool = False) -> None:
         """从任意线程安全地投递消息；droppable=True 时队列满则丢弃（状态帧）。"""
@@ -123,6 +154,8 @@ class WSHub:
             except asyncio.CancelledError:
                 pass
         self._queue = None
+        self._wake = None
+        self._latest_state = None
         self.loop = None
         for ws in list(self.clients):
             try:

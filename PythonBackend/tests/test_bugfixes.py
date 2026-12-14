@@ -236,3 +236,39 @@ def test_server_err_bounds_and_ws_args(tmp_path: Path) -> None:
             assert reply["ok"] is False
             assert reply["error"]["code"] == "bad_request"
     db.close()
+
+
+def test_ws_hub_keeps_events_and_coalesces_state() -> None:
+    class FakeWS:
+        def __init__(self, delay: float = 0.0) -> None:
+            self.delay = delay
+            self.sent: list[dict] = []
+
+        async def send_text(self, text: str) -> None:
+            if self.delay:
+                await asyncio.sleep(self.delay)
+            self.sent.append(json.loads(text))
+
+        async def close(self) -> None:
+            pass
+
+    async def scenario() -> tuple[FakeWS, FakeWS, WSHub]:
+        hub = WSHub()
+        hub.SEND_TIMEOUT = 0.2
+        hub.attach(asyncio.get_running_loop())
+        fast, slow = FakeWS(), FakeWS(delay=5)
+        hub.clients.update({fast, slow})
+        for i in range(200):
+            hub._enqueue({"type": "state", "n": i}, True)
+        for i in range(100):
+            hub._enqueue({"type": "medal", "n": i}, False)
+        await asyncio.sleep(0.5)
+        await hub.close_all()
+        return fast, slow, hub
+
+    fast, slow, hub = asyncio.run(scenario())
+    medals = [m["n"] for m in fast.sent if m["type"] == "medal"]
+    states = [m for m in fast.sent if m["type"] == "state"]
+    assert medals == list(range(100))
+    assert [s["n"] for s in states] == [199]
+    assert slow not in hub.clients and slow.sent == []
