@@ -14,6 +14,8 @@ from typing import Any, Iterable
 
 from ..config import DB_PATH
 
+SCHEMA_VERSION = 1  # 递增时在 Database.__init__ 里加迁移
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS experiments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -162,7 +164,18 @@ class Database:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_SCHEMA)
+            self._migrate_schema()
             self._conn.commit()
+
+    def _migrate_schema(self) -> None:
+        row = self._conn.execute("PRAGMA user_version").fetchone()
+        current = int(row[0]) if row else 0
+        if current > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库 schema 版本 {current} 高于程序支持的 {SCHEMA_VERSION}，请升级软件")
+        # 预留：current < SCHEMA_VERSION 时在此按序执行 ALTER/数据迁移
+        if current < SCHEMA_VERSION:
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def close(self) -> None:
         with self._lock:

@@ -1,10 +1,11 @@
-﻿import asyncio, json, time
+import os
+import asyncio, json, time
 import websockets
 
 async def main():
     ts=[]
     t0=time.time()
-    async with websockets.connect("ws://127.0.0.1:8765/ws", max_size=8_000_000) as ws:
+    async with websockets.connect(f"ws://127.0.0.1:{os.environ.get(\'EAI_PORT\', \'8765\')}/ws", max_size=8_000_000) as ws:
         while time.time()-t0 < 6:
             try: msg=json.loads(await asyncio.wait_for(ws.recv(), timeout=3))
             except asyncio.TimeoutError: print("timeout waiting"); break

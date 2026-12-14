@@ -78,6 +78,7 @@ class Laboratory:
         self._bench_streak: dict[str, int] = {}
         self._bench_best: dict[str, float] = {}
         self._last_trajectory: Any = None   # 最近一次规划出的 Trajectory，供「按规划执行」复用
+        self._inferring = False              # 策略推理进行中：禁止改场景
         self._last_pick: dict[str, Any] | None = None
         self._last_vision: dict[str, Any] | None = None
         self._grasp_check: dict[str, Any] | None = None
@@ -111,6 +112,11 @@ class Laboratory:
             self.stats["trajectories"] += 1
             self.medals.award("first_robot_control")
             self.medals.award("first_trajectory")
+
+
+    def _ensure_scene_mutable(self) -> None:
+        if self._inferring:
+            raise LabError("策略推理进行中，暂不可修改场景", code="conflict")
 
     def shutdown(self) -> None:
         for fn in (
@@ -355,6 +361,7 @@ class Laboratory:
 
     def set_scene(self, spec: dict[str, Any] | SceneSpec) -> dict[str, Any]:
         with self.lock:
+            self._ensure_scene_mutable()
             try:
                 scene = spec if isinstance(spec, SceneSpec) else SceneSpec.from_dict(spec)
             except Exception as exc:
@@ -365,6 +372,7 @@ class Laboratory:
 
     def load_preset(self, name: str) -> dict[str, Any]:
         with self.lock:
+            self._ensure_scene_mutable()
             try:
                 scene = build_preset(name)
             except KeyError as exc:
@@ -399,12 +407,14 @@ class Laboratory:
         obj = ObjectSpec(name=f"{color}_{kind}", kind=kind, color=color,
                          pos=(fx, fy, hh), size=sz)
         with self.lock:
+            self._ensure_scene_mutable()
             spec = self.get_scene()
             spec["objects"].append({**obj.to_dict(), "pos": list(obj.pos)})
             return self.set_scene(spec)
 
     def remove_object(self, object_id: str) -> dict[str, Any]:
         with self.lock:
+            self._ensure_scene_mutable()
             spec = self.get_scene()
             before = len(spec["objects"])
             spec["objects"] = [o for o in spec["objects"] if o.get("object_id") != object_id]
@@ -417,6 +427,7 @@ class Laboratory:
             raise LabError("pos 必须是长度为 3 的坐标数组", code="bad_argument")
         p = [self._finite_float(pos[i], f"pos[{i}]") for i in range(3)]
         with self.lock:
+            self._ensure_scene_mutable()
             spec = self.get_scene()
             found = False
             for o in spec["objects"]:
@@ -436,13 +447,13 @@ class Laboratory:
         return self._vision_detector
 
     def capture_rgbd(self, camera: str = "top_cam", width: int | None = None,
-                     height: int | None = None) -> dict[str, Any]:
+                     height: int | None = None, *, with_depth: bool = True) -> dict[str, Any]:
         width = int(width or SETTINGS.default_vision_width)
         height = int(height or SETTINGS.default_vision_height)
         width = max(64, min(width, SETTINGS.vision_max_width))
         height = max(48, min(height, SETTINGS.vision_max_width))
         # 渲染集中在 engine 的专用渲染线程（GL 上下文是线程绑定的）
-        return self.engine.render_rgbd(camera, width, height)
+        return self.engine.render_rgbd(camera, width, height, with_depth=with_depth)
 
     def detect(self, color: str | None = None, shape: str | None = None,
                camera: str = "top_cam", width: int | None = None,
@@ -469,11 +480,18 @@ class Laboratory:
 
     def vision_capture(self, camera: str = "top_cam", width: int | None = None,
                        height: int | None = None, detect: bool = True,
-                       include_image: bool = True) -> dict[str, Any]:
-        frame = self.capture_rgbd(camera, width, height)
+                       include_image: bool = True, *, include_depth_image: bool = True,
+                       image_format: str = "jpeg") -> dict[str, Any]:
+        fmt = (image_format or "jpeg").lower().strip()
+        if fmt not in ("jpeg", "jpg", "png"):
+            raise LabError("image_format 仅支持 jpeg 或 png", code="bad_argument")
+        if fmt == "jpg":
+            fmt = "jpeg"
+        need_depth = bool(detect or include_depth_image)
+        frame = self.capture_rgbd(camera, width, height, with_depth=need_depth)
         result: dict[str, Any] = {
             "camera": camera, "width": frame["width"], "height": frame["height"],
-            "intrinsics": frame["intrinsics"],
+            "intrinsics": frame["intrinsics"], "image_format": fmt,
         }
         if detect and self._vision_available():
             tcp_pos = self.engine.sim.snapshot()["tcp"]["pos"]
@@ -488,18 +506,20 @@ class Laboratory:
                 self.medals.award("first_detect")
         else:
             result["detections"] = []
-        # 深度转伪彩色便于前端显示
-        depth = frame["depth"]
+        depth = frame.get("depth")
         if depth is not None:
-            import cv2
             dmin = float(np.min(depth[depth > 0])) if np.any(depth > 0) else 0.0
             dmax = float(np.max(depth)) or 1.0
-            norm = np.clip((depth - dmin) / max(dmax - dmin, 1e-6), 0, 1)
-            depth_u8 = (norm * 255).astype(np.uint8)
-            colored = cv2.applyColorMap(depth_u8, cv2.COLORMAP_JET)
-            result["depth_png_b64"] = _png_b64(colored)
             result["depth_stats"] = {"min_m": dmin, "max_m": dmax,
                                      "valid_ratio": float(np.mean(depth > 0))}
+            if include_depth_image:
+                import cv2
+                norm = np.clip((depth - dmin) / max(dmax - dmin, 1e-6), 0, 1)
+                depth_u8 = (norm * 255).astype(np.uint8)
+                colored = cv2.applyColorMap(depth_u8, cv2.COLORMAP_JET)
+                b64 = _image_b64(colored, fmt)
+                result["depth_png_b64"] = b64  # 兼容旧字段名
+                result["depth_image_b64"] = b64
         if include_image:
             import cv2
             rgb_bgr = cv2.cvtColor(frame["rgb"], cv2.COLOR_RGB2BGR)
@@ -507,7 +527,9 @@ class Laboratory:
                 for d in result["detections"]:
                     x, y, w, h = [int(v) for v in d.get("bbox", [0, 0, 0, 0])]
                     cv2.rectangle(rgb_bgr, (x, y), (x + w, y + h), (0, 255, 0), 1)
-            result["rgb_png_b64"] = _png_b64(rgb_bgr)
+            b64 = _image_b64(rgb_bgr, fmt)
+            result["rgb_png_b64"] = b64  # 兼容旧字段名
+            result["rgb_image_b64"] = b64
         return result
 
     def _tool_down_quat(self) -> np.ndarray:
@@ -1120,26 +1142,30 @@ class Laboratory:
             raise LabError("尚未加载模型，请先加载或训练一个模型", code="no_model")
         if not self._learning_available():
             raise LabError("PyTorch 不可用", code="learning_unavailable")
-        runner = self._loaded_policy["runner"]
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理在进行中", code="conflict")
+            self._inferring = True
+        was_paused = False
         sim = self.engine.sim
-        controller = self.engine.controller
-        if controller.is_moving():
-            controller.stop()
-        was_paused = bool(sim.paused)
-        sim.set_paused(True)
-        t_sim0 = float(sim.data.time)
-        init_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
-        scene_name0 = self.scene.name
-        object_count0 = len(self.scene.objects)
-        frames: list[dict[str, Any]] = []
-        max_z: dict[str, float] = {name: float(p[1][2]) for name, p in init_objects.items()}
-        # 每个动作对应的控制周期数：10 Hz 动作 → 10 个 100 Hz 控制周期 = 0.1 s 仿真
-        steps_per_action = max(1, int(round(self.engine.control_hz / max(hz, 1.0))))
-        interval = 1.0 / max(hz, 1.0)
-        t0 = time.time()
-        max_steps = max(1, min(int(steps), 2000))
-        scene_changed = False
         try:
+            runner = self._loaded_policy["runner"]
+            controller = self.engine.controller
+            if controller.is_moving():
+                controller.stop()
+            was_paused = bool(sim.paused)
+            sim.set_paused(True)
+            t_sim0 = float(sim.data.time)
+            init_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
+            scene_name0 = self.scene.name
+            object_count0 = len(self.scene.objects)
+            frames: list[dict[str, Any]] = []
+            max_z: dict[str, float] = {name: float(p[1][2]) for name, p in init_objects.items()}
+            steps_per_action = max(1, int(round(self.engine.control_hz / max(hz, 1.0))))
+            interval = 1.0 / max(hz, 1.0)
+            t0 = time.time()
+            max_steps = max(1, min(int(steps), 2000))
+            scene_changed = False
             for i in range(max_steps):
                 obs = runner.build_obs(sim.snapshot(), runner.joint_names)
                 action = np.asarray(runner.act(obs), dtype=np.float64).reshape(-1)
@@ -1172,51 +1198,57 @@ class Laboratory:
                 remaining = deadline - time.time()
                 if remaining > 0:
                     time.sleep(remaining)
-        finally:
-            sim.set_paused(was_paused)
-        final_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
-        # 按物体名称对齐位移与抬升统计；场景被重建/物体消失时显式标记
-        moved: dict[str, Any] = {}
-        lifted: dict[str, Any] = {}
-        on_table: dict[str, Any] = {}
-        for name, (_oid, p0) in init_objects.items():
-            if name in final_objects:
-                p1 = final_objects[name][1]
-                moved[name] = float(np.linalg.norm(p1 - p0))
-                lifted[name] = float(max_z[name] - p0[2])
-                on_table[name] = bool(p1[2] > -0.05)
-            else:
-                moved[name] = None
-                lifted[name] = None
-                on_table[name] = None
-        # 任务级判定：至少有一个物体被真正抬起过（>15 mm），没有被扫出桌面，场景未变
-        lifted_ok = any(v is not None and v > 0.015 and on_table.get(k) is not False
-                        for k, v in lifted.items())
-        success = bool(lifted_ok and not scene_changed)
-        self.stats["inferences"] += 1
-        if success:
-            self.medals.award("first_model_inference")
-        replay = None
-        if record and frames:
-            replay = self.replays.save(
-                f"策略推理 {self._loaded_policy['model']['name']}", frames,
-                {"model_id": self._loaded_policy["model"]["id"], "success": success,
-                 "object_displacement": moved, "object_max_lift": lifted,
-                 "steps": len(frames), "hz": hz, "scene_changed": scene_changed},
+            final_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
+            moved: dict[str, Any] = {}
+            lifted: dict[str, Any] = {}
+            on_table: dict[str, Any] = {}
+            for name, (_oid, p0) in init_objects.items():
+                if name in final_objects:
+                    p1 = final_objects[name][1]
+                    moved[name] = float(np.linalg.norm(p1 - p0))
+                    lifted[name] = float(max_z[name] - p0[2])
+                    on_table[name] = bool(p1[2] > -0.05)
+                else:
+                    moved[name] = None
+                    lifted[name] = None
+                    on_table[name] = None
+            lifted_ok = any(v is not None and v > 0.015 and on_table.get(k) is not False
+                            for k, v in lifted.items())
+            success = bool(lifted_ok and not scene_changed)
+            self.stats["inferences"] += 1
+            if success:
+                self.medals.award("first_model_inference")
+            replay = None
+            if record and frames:
+                replay = self.replays.save(
+                    f"策略推理 {self._loaded_policy['model']['name']}", frames,
+                    {"model_id": self._loaded_policy["model"]["id"], "success": success,
+                     "object_displacement": moved, "object_max_lift": lifted,
+                     "steps": len(frames), "hz": hz, "scene_changed": scene_changed},
+                )
+            self.db.log(
+                "info", "inference",
+                f"策略推理完成 success={success} steps={len(frames)}",
+                {"displacement": moved, "max_lift": lifted, "on_table": on_table,
+                 "scene_changed": scene_changed,
+                 "model_id": self._loaded_policy["model"]["id"],
+                 "elapsed_s": time.time() - t0},
             )
-        self.db.add_benchmark("policy_inference", success, time.time() - t0,
-                              None, {"displacement": moved, "max_lift": lifted,
-                                     "on_table": on_table,
-                                     "scene_changed": scene_changed,
-                                     "model_id": self._loaded_policy["model"]["id"]})
-        if scene_changed:
-            self.db.log("warn", "inference", "推理期间场景被重建，位移统计已标记为失效")
-        return {"steps": len(frames), "success": success, "object_displacement": moved,
-                "object_max_lift": lifted, "on_table": on_table,
-                "scene_changed": scene_changed, "replay": replay,
-                "model": self._loaded_policy["model"]["name"],
-                "sim_duration_s": float(sim.data.time) - t_sim0,
-                "elapsed_s": time.time() - t0}
+            if scene_changed:
+                self.db.log("warn", "inference", "推理期间场景被重建，位移统计已标记为失效")
+            return {"steps": len(frames), "success": success, "object_displacement": moved,
+                    "object_max_lift": lifted, "on_table": on_table,
+                    "scene_changed": scene_changed, "replay": replay,
+                    "model": self._loaded_policy["model"]["name"],
+                    "sim_duration_s": float(sim.data.time) - t_sim0,
+                    "elapsed_s": time.time() - t0}
+        finally:
+            try:
+                sim.set_paused(was_paused)
+            except Exception:
+                pass
+            with self.lock:
+                self._inferring = False
 
     # ------------------------------------------------------------- 回放
     def replay_list(self) -> list[dict[str, Any]]:
@@ -1352,9 +1384,19 @@ def _policy_obs(snap: dict[str, Any]) -> np.ndarray:
 
 
 def _png_b64(bgr_image) -> str:
+    return _image_b64(bgr_image, "png")
+
+
+def _image_b64(bgr_image, fmt: str = "jpeg") -> str:
     import base64
     import cv2
-    ok, buf = cv2.imencode(".png", bgr_image)
+    fmt = (fmt or "jpeg").lower()
+    if fmt == "jpg":
+        fmt = "jpeg"
+    if fmt == "jpeg":
+        ok, buf = cv2.imencode(".jpg", bgr_image, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    else:
+        ok, buf = cv2.imencode(".png", bgr_image)
     if not ok:
         raise LabError("图像编码失败", code="encode_failed")
     return base64.b64encode(buf.tobytes()).decode("ascii")

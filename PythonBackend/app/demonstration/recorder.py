@@ -109,6 +109,7 @@ class DemonstrationRecorder:
             pass
         if not frames:
             raise RuntimeError("录制期间没有采集到任何帧（仿真可能处于暂停状态）")
+        _relabel_near_identity_actions(frames)
 
         now = time.time()
         stamp = time.strftime('%Y%m%d_%H%M%S', time.localtime(now))
@@ -172,3 +173,25 @@ class DemonstrationRecorder:
                 "duration_s": (float(self._frames[-1]["t"]) if self._frames else 0.0),
                 "last_path": str(self._last_path) if self._last_path else None,
             }
+
+
+def _relabel_near_identity_actions(frames: list[dict], eps: float = 1e-3) -> None:
+    """当 action_q≈q（近恒等标签）时，改用下一帧关节位姿作为动作，改善 BC 闭环。
+
+    不改变动作维度；最后一帧保持原标签。仅在整段示教都接近恒等时启用，
+    避免干扰本来就有明确控制指令的录制。
+    """
+    if len(frames) < 2:
+        return
+    diffs = []
+    for fr in frames:
+        q = fr.get("q") or []
+        aq = fr.get("action_q") or []
+        if len(q) != 6 or len(aq) != 6:
+            return
+        diffs.append(max(abs(float(a) - float(b)) for a, b in zip(aq, q)))
+    if sum(1 for d in diffs if d < eps) < 0.8 * len(diffs):
+        return
+    for i in range(len(frames) - 1):
+        frames[i]["action_q"] = [float(v) for v in frames[i + 1]["q"]]
+        frames[i]["action_gripper"] = float(frames[i + 1]["gripper"])

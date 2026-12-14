@@ -1,5 +1,6 @@
-﻿import json, base64, urllib.request, concurrent.futures, time
-B="http://127.0.0.1:8765"
+import os
+import json, base64, urllib.request, concurrent.futures, time
+B=f"http://127.0.0.1:{os.environ.get('EAI_PORT', '8765')}"
 def cap(i):
     t0=time.time()
     r=json.loads(urllib.request.urlopen(B+"/api/vision/capture?camera=top_cam&width=320&height=240&detect=true", timeout=60).read())

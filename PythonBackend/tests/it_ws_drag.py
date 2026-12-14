@@ -1,4 +1,5 @@
-﻿import asyncio
+import os
+import asyncio
 import json
 import time
 
@@ -8,7 +9,7 @@ import websockets
 async def main():
     errors = []
     closed = None
-    async with websockets.connect("ws://127.0.0.1:8765/ws", max_size=8_000_000) as ws:
+    async with websockets.connect(f"ws://127.0.0.1:{os.environ.get(\'EAI_PORT\', \'8765\')}/ws", max_size=8_000_000) as ws:
         q = None
         states = 0
         t0 = time.time()

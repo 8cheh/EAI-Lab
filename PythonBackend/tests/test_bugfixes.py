@@ -272,3 +272,33 @@ def test_ws_hub_keeps_events_and_coalesces_state() -> None:
     assert medals == list(range(100))
     assert [s["n"] for s in states] == [199]
     assert slow not in hub.clients and slow.sent == []
+
+
+
+def test_vision_jpeg_and_schema_version(tmp_path: Path) -> None:
+    from app.data.db import Database, SCHEMA_VERSION
+    db = Database(tmp_path / "ver.sqlite3")
+    ver = db._conn.execute("PRAGMA user_version").fetchone()[0]
+    assert int(ver) == SCHEMA_VERSION
+    db.close()
+
+    db2 = Database(tmp_path / "cap.sqlite3")
+    lab = Laboratory(scene_name="basic", realtime=False, start_engine=False, db=db2)
+    lab.engine.start()
+    try:
+        app = create_app(lab)
+        with TestClient(app) as client:
+            r = client.get("/api/vision/capture", params={
+                "detect": "false", "include_depth_image": "false", "image_format": "jpeg"})
+            assert r.status_code == 200, r.text
+            body = r.json()["result"]
+            assert body.get("image_format") == "jpeg"
+            assert "rgb_png_b64" in body and len(body["rgb_png_b64"]) > 50
+            assert "depth_png_b64" not in body
+            r404 = client.post("/api/scene/object", json={"op": "remove", "object_id": "missing"})
+            assert r404.status_code == 404
+            assert r404.json()["error"]["code"] == "not_found"
+    finally:
+        lab.engine.stop()
+        lab.shutdown()
+        db2.close()

@@ -115,7 +115,8 @@ def test_scene_bad_objects_400(client):
         {"op": "explode"},
     ):
         r = client.post("/api/scene/object", json=payload)
-        assert r.status_code == 400, (payload, r.text)
+        expect = {404} if payload.get("op") in ("remove", "move") and payload.get("object_id") == "nope" else {400}
+        assert r.status_code in expect, (payload, r.status_code, r.text)
         assert _has_chinese(_err_message(r))
 
 

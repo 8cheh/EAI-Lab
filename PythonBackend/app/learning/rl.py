@@ -49,7 +49,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ..config import LOG_DIR, MODEL_DIR
+from ..config import SETTINGS, LOG_DIR, MODEL_DIR
 from ..kinematics.kinematics import Kinematics
 from ..simulation.model_builder import FINGER_CLOSED, JOINT_LIMITS_RAD, JOINT_NAMES
 from ..simulation.scene import ObjectSpec, SceneSpec, ZoneSpec
@@ -456,6 +456,8 @@ class RLEnv:
         self.episode_steps = 0
         self.episodes += 1
         self._prev_dist = self._distance()
+        if self.task == "push":
+            self._prev_tcp_obj = float(np.linalg.norm(self._tcp_position()[:2] - self._object_position()[:2]))
         self.last_info = {
             "episode": int(self.episodes),
             "target": self.target.copy(),
@@ -488,6 +490,14 @@ class RLEnv:
 
         dist = self._distance()
         reward = self.reward_scale * (self._prev_dist - dist)
+        # push：额外奖励 TCP 靠近物体，缓解“碰不到方块 → 奖励全零”的信用分配问题
+        if self.task == "push":
+            tcp = self._tcp_position()
+            obj = self._object_position()
+            tcp_obj = float(np.linalg.norm(tcp[:2] - obj[:2]))
+            prev_tcp_obj = float(getattr(self, "_prev_tcp_obj", tcp_obj))
+            reward += 0.35 * self.reward_scale * (prev_tcp_obj - tcp_obj)
+            self._prev_tcp_obj = tcp_obj
         self._prev_dist = dist
 
         self.episode_steps += 1
@@ -1047,9 +1057,9 @@ class RLTrainer:
 
         # 低配置机器：全程固定 2 个 CPU 线程
         try:
-            torch.set_num_threads(2)
+            torch.set_num_threads(max(1, int(SETTINGS.training_threads)))
         except (RuntimeError, ValueError):  # pragma: no cover
-            logger.warning("torch.set_num_threads(2) 失败，继续使用默认线程数")
+            logger.warning("torch.set_num_threads(%s) 失败，继续使用默认线程数", SETTINGS.training_threads)
         self._device = torch.device(self.config["device"])
 
         self._lock = threading.RLock()

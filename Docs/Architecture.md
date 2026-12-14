@@ -122,8 +122,8 @@
 
 | 文件 | 职责 | 关键点 |
 | --- | --- | --- |
-| `GodotClient\project.godot` | 项目配置 | `config/features=("4.7","Forward+（Vulkan）")`；视口 1600×900、`stretch/mode="canvas_items"`、`aspect="expand"`（可缩放）；`msaa_3d=0`；2D/3D 物理对客户端无意义（3D gravity 0） |
-| `main.tscn` / `main.gd` | 主界面 | 根 `Control` + `HSplitContainer`（split_offset 880）；左侧工具条（第三人称/俯视/自由/腕部）+ `SubViewportContainer` + `SubViewport`（`msaa_3d=DISABLED`）；右侧 `TabContainer` 注册 11 个标签页；底部状态栏（连接、仿真时间/运动进度/碰撞、FPS、后端内存与线程、快捷键提示）；`_unhandled_key_input` 处理快捷键；标签页脚本缺失时显示占位提示而不是崩溃 |
+| `GodotClient\project.godot` | 项目配置 | `config/features=("4.7","Forward+（Vulkan）")`；视口 1600×900、`stretch/mode="canvas_items"`、`aspect="expand"`（可缩放）；`msaa_3d` 由运行时按 low_end_mode 切换（高配 4×）；2D/3D 物理对客户端无意义（3D gravity 0） |
+| `main.tscn` / `main.gd` | 主界面 | 根 `Control` + `HSplitContainer`（split_offset 880）；左侧工具条（第三人称/俯视/自由/腕部）+ `SubViewportContainer` + `SubViewport`（高配 MSAA 4×；`low_end_mode` 时关闭）；右侧 `TabContainer` 注册 11 个标签页；底部状态栏（连接、仿真时间/运动进度/碰撞、FPS、后端内存与线程、快捷键提示）；`_unhandled_key_input` 处理快捷键；标签页脚本缺失时显示占位提示而不是崩溃 |
 | `lab_view.gd` | 3D 显示 | Forward+ 环境（SSAO/Glow/SSR/PCSS 软阴影/轻雾）+ 程序化实验室布景（墙板/窗/灯带/安全垫/机柜/信息屏）+ 桌面金属包边与桌腿（客户端纯显示）+ 底座 LED 状态环 + 末端轨迹点 + 物体标签；`MJ_BASIS` 把 MuJoCo 的 Z-up 旋转到 Godot 的 Y-up；按 `display.bodies[].geoms` 建 box/sphere/cylinder/capsule/plane 网格；每帧 `apply_state` 只写 `bodies[].pos/quat` 与 TCP 绿点；目标区画半透明圆盘；`link6` 上挂腕部相机（位置与 MuJoCo 中一致）；环绕/俯视/自由/腕部四种相机；右键拖动旋转、滚轮缩放 |
 | `autoload\api.gd` | 网络层 | `WebSocketPeer` 连 `/ws`，`inbound_buffer_size=4 MB`，断线每 2 s 重连；`HTTPRequest` 每次请求新建节点（超时 60 s）；信号 `connection_changed / state_received / log_received / medal_received / flow_event_received / ide_output_received / hello_received`；`cmd()` 走 WS 并等待 `response` |
 | `autoload\app_state.gd` | 共享状态 | 缓存最新 `state`、模型元数据、日志、回放帧；供各标签页只读访问 |
@@ -348,16 +348,16 @@ mujoco-sim（daemon 线程，100 Hz）
 2. **未生成独立 exe**：导出模板（约 1.2 GB）未能下载；仓库也没有 `export_presets.cfg`，导出前需先建 `Windows Desktop` 预设。该流程未在本机验证。
 3. **灰色物体检测**：`gray` 没有饱和色相，颜色通道继续按背景排除；另有 `_detect_uncolored` 用真实深度凸起分割（桌面上方 2.5~6.8 cm、工作区 ROI），排除已识别彩色物体与机械臂自身（当前 TCP、固定底座）后，把剩下的连通域按形状分类为 cube/sphere/cylinder，颜色记为 `gray`。
 4. **视觉坐标是可见表面点**：`pos_world` 为像素质心 + 深度的反投影点，不是几何中心；`top_cam` 水平偏差中位约 4.5 mm、`wrist_cam` 约 6.45 mm。
-5. **无强化学习**：只有行为克隆；没有 RL 训练器、环境封装、奖励函数或经验回放。
+5. **强化学习（PPO）已实现**：`reach` 可用；`push` 任务仍偏难（奖励已加靠近塑形，成功率仍依赖训练预算）。
 6. **无自动示教数据增强**：没有时间缩放、镜像、加噪等增强。
 7. **无多机器人 / 多相机同步采集**：单机器人、两相机、单帧渲染。
 8. **脚本执行不是安全沙箱**：IDE 脚本以当前用户权限运行，可访问文件与网络；仅做到超时终止与输出回显。
 9. **仅在 Windows 上测试**：未在 Linux/macOS 验证。
 10. **Benchmark 数值依赖硬件与运行时状态**：不对成功率/耗时作承诺；`benchmarks` 表里既能查到成功也能查到失败记录。
 11. **低配置模式已联动核心参数**：`low_end_mode` 默认 true，启动时即把状态推送设为 15 Hz、视觉默认分辨率设为 240×180；`POST /api/settings` 切换时同步生效状态频率与分辨率。训练仍固定 2 线程，客户端 MSAA 关闭、阴影贴图 1024 未随该开关变化。
-12. **课程无专用界面**：16 课与接口已实现，客户端没有课程标签页。
+12. **课程界面**：16 课与接口已实现；客户端在「实验数据」页提供课程子页（非独立顶栏标签）。
 13. **客户端标签页脚本缺失时的降级**：`main.gd` 的 `_build_tabs()` 在 `res://tabs/xxx.gd` 不存在时插入占位文本（并提示“该模块界面脚本尚未生成，后端功能可通过 REST/WebSocket 使用”），不会崩溃——这是容错，不代表该页可用。
-14. **`icon.svg` 缺失**：`project.godot` 引用但仓库无此文件；放入任意图标即可。
+14. **客户端图标 / 导出预设**：仓库已包含 `GodotClient/icon.svg` 与 `export_presets.cfg`（导出仍依赖本机 Godot 导出模板）。
 15. **未测得具体帧率**：只提供状态栏实时 FPS 显示，文档不承诺数值。
 16. **Benchmark 目标与预设的错配已修复**：早期 `vision_grasp` 因目标写死 `green`+`sphere`、`vision` 预设里没有绿色球体而失败；后续已按预设对齐目标，历史失败记录仍保留在 `benchmarks` 表中用于对照，不应再视为当前缺陷。
 
@@ -365,7 +365,7 @@ mujoco-sim（daemon 线程，100 Hz）
 
 ## 9. 后续扩展
 
-**强化学习（未实现，接入点在现有结构里）**
+**强化学习（已实现 PPO；后续可扩展）**
 
 - 环境封装：`SimulationEngine` + `step_manual()` 已能提供「同步步进 + 结构化观测」，可直接包成 `reset()/step(action)` 接口。
 - 动作执行：`RobotController.apply_direct(q, gripper)` 已绕过规划直接写执行器，适合连续动作的 RL 策略。
@@ -388,4 +388,4 @@ mujoco-sim（daemon 线程，100 Hz）
 
 **工程性改进（当前已知）**
 
-- `low_end_mode` 已联动分辨率/状态频率，后续继续联动训练线程；`state_hz` 与实现一致（改为可整除的频率或按时间戳节流）；`script_max_memory_mb` 与 `training_threads` 目前只声明未使用；补课程页面（16 课的进度与判定展示）；`export_presets.cfg` 与 `icon.svg` 入库。
+- `low_end_mode` 已联动分辨率/状态频率/训练线程，并驱动 Godot 画质档位（MSAA/SSAO/SSR/SDFGI/阴影）；`script_max_memory_mb` 由 IDE 执行器按 RSS 强制终止超限脚本；SQLite 使用 `PRAGMA user_version` 做 schema 版本标记。

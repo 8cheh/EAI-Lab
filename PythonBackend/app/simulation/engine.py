@@ -229,10 +229,26 @@ class SimulationEngine:
                 if job is None:
                     break
                 camera, width, height, event, box = job
+                with_depth = True
+                if isinstance(box, dict) and "with_depth" in box:
+                    with_depth = bool(box.pop("with_depth", True))
                 try:
+                    import mujoco
+                    # 只在锁内拷贝物理状态，真正的 GL 渲染在锁外，避免卡住 100 Hz 控制环
                     with self.sim.lock:
-                        rgb, depth = renderer.render(self.sim.data, camera, width, height)
-                        cam_pos, cam_rot = renderer.camera_pose(self.sim.data, camera)
+                        data = mujoco.MjData(self.sim.model)
+                        data.qpos[:] = self.sim.data.qpos
+                        data.qvel[:] = self.sim.data.qvel
+                        data.act[:] = self.sim.data.act
+                        data.ctrl[:] = self.sim.data.ctrl
+                        data.time = float(self.sim.data.time)
+                        if self.sim.model.nmocap:
+                            data.mocap_pos[:] = self.sim.data.mocap_pos
+                            data.mocap_quat[:] = self.sim.data.mocap_quat
+                        mujoco.mj_forward(self.sim.model, data)
+                    rgb, depth = renderer.render(
+                        data, camera, width, height, with_depth=with_depth)
+                    cam_pos, cam_rot = renderer.camera_pose(data, camera)
                     box["result"] = {
                         "rgb": rgb, "depth": depth,
                         "intrinsics": renderer.intrinsics_for(camera, width, height),
@@ -247,46 +263,51 @@ class SimulationEngine:
             renderer.close()
 
     def render_rgbd(self, camera: str, width: int, height: int,
-                    timeout: float = 30.0) -> dict[str, Any]:
+                    timeout: float = 30.0, *, with_depth: bool = True) -> dict[str, Any]:
         """取一帧真实 RGB-D；若拿到空帧/黑帧则重建渲染器重试一次，仍失败则显式报错。"""
         result: dict[str, Any] | None = None
         last_error: Exception | None = None
         for attempt in range(2):
             try:
-                result = self._render_once(camera, width, height, timeout)
+                result = self._render_once(camera, width, height, timeout, with_depth=with_depth)
             except Exception as exc:
                 last_error = exc
                 self._stop_render_thread()
                 continue
-            if self._frame_looks_valid(result):
+            if self._frame_looks_valid(result, with_depth=with_depth):
                 return result
             last_error = RuntimeError("渲染返回空帧/黑帧")
             self._stop_render_thread()   # 重建 GL 上下文与渲染器后再试
         raise RuntimeError(f"MuJoCo 离屏渲染连续失败：{last_error}")
 
     def _render_once(self, camera: str, width: int, height: int,
-                     timeout: float) -> dict[str, Any]:
+                     timeout: float, *, with_depth: bool = True) -> dict[str, Any]:
+        # 启动线程仍需锁；等待渲染完成时释放锁，让多个请求可以排队进专用渲染线程
         with self._render_lock:
             self._start_render_thread()
             event = threading.Event()
-            box: dict[str, Any] = {}
+            box: dict[str, Any] = {"with_depth": with_depth}
             self._render_queue.put((camera, width, height, event, box))
-            if not event.wait(timeout):
-                raise TimeoutError(f"MuJoCo 离屏渲染超时（{timeout:.0f} s）")
-            if "error" in box:
-                raise RuntimeError(f"MuJoCo 离屏渲染失败: {box['error']}")
-            return box["result"]
+        if not event.wait(timeout):
+            raise TimeoutError(f"MuJoCo 离屏渲染超时（{timeout:.0f} s）")
+        if "error" in box:
+            raise RuntimeError(f"MuJoCo 离屏渲染失败: {box['error']}")
+        return box["result"]
 
     @staticmethod
-    def _frame_looks_valid(result: dict[str, Any]) -> bool:
+    def _frame_looks_valid(result: dict[str, Any], *, with_depth: bool = True) -> bool:
         rgb = result.get("rgb")
         depth = result.get("depth")
-        if rgb is None or depth is None or getattr(rgb, "size", 0) == 0:
+        if rgb is None or getattr(rgb, "size", 0) == 0:
             return False
         # 全黑 RGB 说明这一帧没有渲染出任何东西（上下文/场景异常）
         if int(rgb.max()) == 0:
             return False
-        return np.isfinite(depth).any()
+        if with_depth:
+            if depth is None or getattr(depth, "size", 0) == 0:
+                return False
+            return np.isfinite(depth).any()
+        return True
 
     def _stop_render_thread(self) -> None:
         with self._render_lock:

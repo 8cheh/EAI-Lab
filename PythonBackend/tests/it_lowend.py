@@ -1,8 +1,9 @@
-﻿import asyncio, json, time, urllib.request
+import os
+import asyncio, json, time, urllib.request
 import websockets
 
 def post(p,b):
-    r=urllib.request.Request("http://127.0.0.1:8765"+p, data=json.dumps(b).encode(), headers={"Content-Type":"application/json"})
+    r=urllib.request.Request(f"http://127.0.0.1:{os.environ.get('EAI_PORT', '8765')}"+p, data=json.dumps(b).encode(), headers={"Content-Type":"application/json"})
     return json.loads(urllib.request.urlopen(r, timeout=30).read())
 
 async def count_states(seconds=4.0):
