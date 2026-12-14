@@ -313,6 +313,9 @@ class RLEnv:
         for _ in range(200):
             obj = self.rng.uniform(lo_o, hi_o)
             goal = self.rng.uniform(lo_g, hi_g)
+            # 避开机械臂 HOME 姿态下夹爪投影区（约 x=0.36, y=0.0），避免初始生成穿模
+            if abs(float(obj[0]) - 0.364) < 0.075 and abs(float(obj[1])) < 0.075:
+                continue
             last = (obj, goal)
             if float(np.linalg.norm(goal - obj)) >= min_dist:
                 return obj, goal
@@ -433,11 +436,21 @@ class RLEnv:
             self.rng = np.random.default_rng(self.seed)
 
         if self.task == "push":
-            # 重采样物体/目标区并重建 MJCF（保证物体精确落在桌面上，不穿模）
-            scene = self._make_scene()
-            self.sim.rebuild_scene(scene)
-            self.kin = Kinematics(self.sim.model)
-            self._refresh_index(scene)
+            # 零重编译热重置：直接更新物体 freejoint 位姿与目标区位置，避免每回合重编译 MJCF
+            obj_xy, goal_xy = self._sample_push_setup()
+            self.target = np.array([goal_xy[0], goal_xy[1], 0.0], dtype=np.float64)
+            self.goal = self.target.copy()
+            self.sim.reset(keep_objects=True)
+            assert self._object_id is not None
+            self.sim.set_object_pose(
+                self._object_id,
+                (float(obj_xy[0]), float(obj_xy[1]), 0.020),
+            )
+            self.sim.update_zone(
+                0,
+                (float(goal_xy[0]), float(goal_xy[1]), 0.0015),
+                radius=self.config["push_goal_radius"],
+            )
             self.sim.set_gripper_opening(0.0)  # push 时夹爪闭合，作为刚性推杆
         else:
             self.sim.reset(keep_objects=True)

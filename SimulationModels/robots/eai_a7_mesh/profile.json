@@ -1,0 +1,47 @@
+{
+  "profile_id": "eai_a7_mesh",
+  "name": "EAI-A7 Mesh（自建七轴冗余网格臂）",
+  "model_file": "robot.xml",
+  "arm_joints": ["A7_J1", "A7_J2", "A7_J3", "A7_J4", "A7_J5", "A7_J6", "A7_J7"],
+  "arm_actuators": [
+    "act_A7_J1", "act_A7_J2", "act_A7_J3", "act_A7_J4",
+    "act_A7_J5", "act_A7_J6", "act_A7_J7"
+  ],
+  "gripper": {
+    "mode": "parallel_two_finger",
+    "joints": ["A7_FL", "A7_FR"],
+    "actuators": ["act_A7_FL", "act_A7_FR"],
+    "travel_m": 0.028,
+    "max_width_m": 0.056,
+    "inverted": true,
+    "ctrl_open": 0.0,
+    "ctrl_closed": 0.028,
+    "description": "两指平行夹爪"
+  },
+  "tcp_site": "tcp",
+  "home_qpos": [0.0, 0.72, 0.0, 1.85, 0.0, 0.57, 0.0],
+  "ik_seeds": [
+    [0.0, 0.72, 0.0, 1.85, 0.0, 0.57, 0.0],
+    [0.0, 0.55, 0.0, 1.55, 0.0, 0.90, 0.0],
+    [0.5, 0.75, -0.2, 1.80, 0.1, 0.55, 0.2],
+    [-0.5, 0.75, 0.2, 1.80, -0.1, 0.55, -0.2]
+  ],
+  "vel_limits": {
+    "A7_J1": 2.0, "A7_J2": 2.0, "A7_J3": 2.2, "A7_J4": 2.2,
+    "A7_J5": 3.0, "A7_J6": 3.0, "A7_J7": 3.2
+  },
+  "acc_limits": {
+    "A7_J1": 6.0, "A7_J2": 6.0, "A7_J3": 6.0, "A7_J4": 6.0,
+    "A7_J5": 9.0, "A7_J6": 9.0, "A7_J7": 9.0
+  },
+  "base_body": "a7_base",
+  "end_effector_body": "a7_link7",
+  "gripper_bodies": ["a7_finger_left", "a7_finger_right"],
+  "gripper_geoms": ["a7_palm_vis", "a7_palm_col", "a7_fl_geo", "a7_fr_geo"],
+  "finger_geoms": ["a7_fl_geo", "a7_fr_geo"],
+  "tcp_site_offset": [0.0, 0.0, 0.058],
+  "cameras": ["wrist_cam", "top_cam", "side_cam"],
+  "geometry_meta": {
+    "max_reach_m": 1.028
+  }
+}

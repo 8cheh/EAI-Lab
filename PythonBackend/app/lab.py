@@ -20,7 +20,9 @@ from .demonstration.recorder import DemonstrationRecorder
 from .flows.engine import FlowEngine
 from .replay.store import ReplayStore
 from .robot.controller import GRIPPER_OPEN_M
+from .simulation.assets_loader import discover_robots, load_robot_profile
 from .simulation.engine import SimulationEngine
+from .simulation.math3d import mat_to_quat
 from .simulation.model_builder import CAMERA_NAMES, robot_metadata
 from .simulation.scene import (
     COLOR_NAMES_ZH,
@@ -176,25 +178,49 @@ class Laboratory:
 
     def robot_model(self) -> dict[str, Any]:
         sim = self.engine.sim
+        cam_names = list(sim.binding.camera_ids.keys()) or list(CAMERA_NAMES)
         intrinsic: dict[str, Any] = {}
-        for cam in CAMERA_NAMES:
+        for cam in cam_names:
             try:
                 intrinsic[cam] = self.engine.camera_intrinsics(
                     cam, SETTINGS.default_vision_width, SETTINGS.default_vision_height)
             except Exception:
                 intrinsic[cam] = {}
         return {
-            "robot": robot_metadata(),
-            "display": sim.display_model(),
+            "robot": robot_metadata(sim.profile, sim.model),
+            "display": sim.display_model(scene_revision=self.engine.scene_revision),
             "cameras": intrinsic,
-            "scene": self.scene.to_dict(),
+            "scene": sim.scene.to_dict(),
+            "scene_revision": self.engine.scene_revision,
         }
+
+    def list_robots(self) -> list[dict[str, Any]]:
+        return discover_robots()
+
+    def load_robot(self, profile_id_or_path: str) -> dict[str, Any]:
+        with self.lock:
+            self._ensure_scene_mutable()
+            try:
+                profile = load_robot_profile(profile_id_or_path)
+            except Exception as exc:
+                raise LabError(f"加载机器人模型失败：{exc}", code="robot_load_failed") from exc
+            try:
+                self.engine.load_robot(profile, scene=self.scene)
+            except Exception as exc:
+                raise LabError(f"装配机器人模型失败：{exc}", code="robot_load_failed") from exc
+            self._last_trajectory = None
+            self.db.log("info", "robot", f"切换机器人：{profile.name}")
+            return self.robot_model()
 
     def state(self) -> dict[str, Any]:
         snap = self.engine.sim.snapshot()
+        snap["scene_revision"] = self.engine.scene_revision
         snap["motion"] = self.engine.controller.state()
         snap["grasp_check"] = self._grasp_check
         snap["last_vision"] = self._last_vision
+        markers = self.engine.debug_markers()
+        if markers:
+            snap["debug_markers"] = markers
         return snap
 
     # --------------------------------------------------------------- 运动
@@ -212,7 +238,8 @@ class Laboratory:
         return arr
 
     def move_j(self, q, *, speed: float = 1.0, label: str = "关节运动") -> dict[str, Any]:
-        q = self._as_float_array(q, "关节角", 6)
+        dof = self.engine.sim.binding.dof
+        q = self._as_float_array(q, "关节角", dof)
         try:
             speed = float(speed)
         except (TypeError, ValueError) as exc:
@@ -248,13 +275,15 @@ class Laboratory:
         return self.engine.controller.state()
 
     def jog_joint(self, index: int, delta: float) -> dict[str, Any]:
-        if not 0 <= int(index) < 6:
-            raise LabError(f"关节索引必须在 0..5，收到 {index}", code="bad_argument")
+        dof = self.engine.sim.binding.dof
+        if not 0 <= int(index) < dof:
+            raise LabError(f"关节索引必须在 0..{dof - 1}，收到 {index}", code="bad_argument")
         d = self._as_float_array([delta], "关节增量", 1)[0]
         return self.engine.controller.jog_joint(int(index), float(d))
 
     def move_velocity(self, velocities) -> dict[str, Any]:
-        v = self._as_float_array(velocities, "关节速度", 6)
+        dof = self.engine.sim.binding.dof
+        v = self._as_float_array(velocities, "关节速度", dof)
         if np.max(np.abs(v)) > 4.0:
             raise LabError("关节速度超过 4 rad/s 的安全上限", code="unsafe_velocity")
         return self.engine.controller.move_velocity(v)
@@ -272,7 +301,7 @@ class Laboratory:
         return self.engine.controller.stop()
 
     def home(self) -> dict[str, Any]:
-        return self.move_j(HOME_QPOS, speed=1.0, label="回到初始位姿")
+        return self.move_j(self.engine.sim.profile.default_home_qpos(), speed=1.0, label="回到初始位姿")
 
     def pause(self, paused: bool = True) -> dict[str, Any]:
         self.engine.set_paused(bool(paused))
@@ -289,7 +318,8 @@ class Laboratory:
 
     # ------------------------------------------------------------- 运动学
     def fk(self, q=None) -> dict[str, Any]:
-        qq = self.engine.sim.joint_positions() if q is None else self._as_float_array(q, "关节角", 6)
+        dof = self.engine.sim.binding.dof
+        qq = self.engine.sim.joint_positions() if q is None else self._as_float_array(q, "关节角", dof)
         try:
             out = self.engine.kin.fk_full(qq)
         except Exception as exc:
@@ -299,6 +329,7 @@ class Laboratory:
         return out
 
     def ik(self, position, euler=None, quat=None, seed=None) -> dict[str, Any]:
+        dof = self.engine.sim.binding.dof
         pos = self._as_float_array(position, "目标位置", 3)
         if euler is not None:
             euler = self._as_float_array(euler, "目标姿态（RPY）", 3).tolist()
@@ -308,7 +339,7 @@ class Laboratory:
             if norm < 1e-6:
                 raise LabError("目标姿态四元数不能为零向量", code="bad_argument")
             quat = (qn / norm).tolist()
-        seed_q = None if seed is None else self._as_float_array(seed, "IK 种子", 6)
+        seed_q = None if seed is None else self._as_float_array(seed, "IK 种子", dof)
         if seed_q is None:
             seed_q = self.engine.sim.joint_positions()
         res = self.engine.kin.ik(pos, target_euler=euler, target_quat=quat, q_seed=seed_q)
@@ -322,9 +353,17 @@ class Laboratory:
 
     def plan_joint(self, q, speed: float = 1.0) -> dict[str, Any]:
         from .planning.planning import plan_joint as _plan
+        dof = self.engine.sim.binding.dof
         q_from = self.engine.sim.joint_positions()
-        traj = _plan(q_from, self.engine.kin.clamp(self._as_float_array(q, "关节角", 6)), speed_scale=speed)
+        traj = _plan(
+            q_from,
+            self.engine.kin.clamp(self._as_float_array(q, "关节角", dof)),
+            speed_scale=speed,
+            kin=self.engine.kin,
+        )
         self._last_trajectory = traj
+        if traj.tcp_path:
+            self.engine.set_debug_marker("trajectory", traj.tcp_path)
         return traj.to_summary()
 
     def plan_cartesian(self, position, euler=None, speed: float = 0.1) -> dict[str, Any]:
@@ -337,6 +376,8 @@ class Laboratory:
             raise LabError(str(exc), code=getattr(exc, "code", "planning_failed"),
                            detail=getattr(exc, "detail", {})) from exc
         self._last_trajectory = traj
+        if traj.tcp_path:
+            self.engine.set_debug_marker("trajectory", traj.tcp_path)
         return traj.to_summary()
 
     def execute_last_plan(self) -> dict[str, Any]:
@@ -345,8 +386,9 @@ class Laboratory:
             traj = self._last_trajectory
             if traj is None:
                 raise LabError("没有可执行的轨迹，请先完成一次规划", code="no_plan")
+            dof = self.engine.sim.binding.dof
             q_now = self.engine.sim.joint_positions()
-            start_q = np.asarray(traj.waypoints[0], dtype=np.float64).reshape(6)
+            start_q = np.asarray(traj.waypoints[0], dtype=np.float64).reshape(dof)
             drift = float(np.max(np.abs(start_q - q_now)))
             if drift > 0.10:
                 raise LabError(
@@ -366,8 +408,8 @@ class Laboratory:
                 scene = spec if isinstance(spec, SceneSpec) else SceneSpec.from_dict(spec)
             except Exception as exc:
                 raise LabError(f"场景配置无效：{exc}", code="bad_scene") from exc
-            self.engine.rebuild_scene(scene)
             self.scene = scene
+            self.engine.rebuild_scene(scene)
             return self.scene.to_dict()
 
     def load_preset(self, name: str) -> dict[str, Any]:
@@ -377,8 +419,8 @@ class Laboratory:
                 scene = build_preset(name)
             except KeyError as exc:
                 raise LabError(str(exc), code="unknown_preset") from exc
-            self.engine.rebuild_scene(scene)
             self.scene = scene
+            self.engine.rebuild_scene(scene)
             self.db.log("info", "scene", f"加载场景预设 {name}")
             return self.scene.to_dict()
 
@@ -423,21 +465,20 @@ class Laboratory:
             return self.set_scene(spec)
 
     def move_object(self, object_id: str, pos: list[float]) -> dict[str, Any]:
+        """零重编译热更新物体位姿（直接写 MuJoCo freejoint qpos + mj_forward）。"""
         if not isinstance(pos, (list, tuple)) or len(pos) != 3:
             raise LabError("pos 必须是长度为 3 的坐标数组", code="bad_argument")
         p = [self._finite_float(pos[i], f"pos[{i}]") for i in range(3)]
         with self.lock:
             self._ensure_scene_mutable()
-            spec = self.get_scene()
-            found = False
-            for o in spec["objects"]:
-                if o.get("object_id") == object_id:
-                    o["pos"] = p
-                    found = True
-                    break
-            if not found:
+            if not self.engine.sim.set_object_pose(object_id, p):
                 raise LabError(f"未找到物体 {object_id}", code="not_found")
-            return self.set_scene(spec)
+            # 同步更新 lab.scene 引用（与 sim.scene 保持一致）
+            for o in self.scene.objects:
+                if o.object_id == object_id:
+                    o.pos = (p[0], p[1], p[2])
+                    break
+            return self.scene.to_dict()
 
     # --------------------------------------------------------------- 视觉
     def _detector(self):
@@ -532,6 +573,103 @@ class Laboratory:
             result["rgb_image_b64"] = b64
         return result
 
+    def vision_stream_frame(
+        self,
+        camera: str = "wrist_cam",
+        width: int = 320,
+        height: int = 240,
+        *,
+        quality: int = 80,
+        channel: str = "rgb",
+    ) -> tuple[bytes, float]:
+        """渲染一帧低延迟 JPEG（供 Godot PiP 画中画与 MJPEG 实时预览流）。"""
+        import cv2
+        w = max(64, min(int(width), SETTINGS.vision_max_width))
+        h = max(48, min(int(height), SETTINGS.vision_max_width))
+        q = max(30, min(int(quality), 95))
+        if channel == "depth":
+            frame = self.engine.render_rgbd(camera, w, h)
+            depth = frame["depth"]
+            dmin = float(np.min(depth[depth > 0])) if np.any(depth > 0) else 0.0
+            dmax = float(np.max(depth)) or 1.0
+            norm = np.clip((depth - dmin) / max(dmax - dmin, 1e-6), 0.0, 1.0)
+            bgr = cv2.applyColorMap((norm * 255).astype(np.uint8), cv2.COLORMAP_JET)
+        else:
+            frame = self.engine.render_rgb(camera, w, h)
+            bgr = cv2.cvtColor(frame["rgb"], cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
+        if not ok:
+            raise LabError("JPEG 编码失败", code="encode_failed")
+        return buf.tobytes(), float(frame.get("sim_time", 0.0))
+
+    def vision_segmentation(
+        self,
+        camera: str = "top_cam",
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        include_image: bool = True,
+    ) -> dict[str, Any]:
+        """渲染实例分割图（按 MuJoCo geom id 着色），返回标签映射与像素统计。"""
+        w = max(64, min(int(width or SETTINGS.default_vision_width), SETTINGS.vision_max_width))
+        h = max(48, min(int(height or SETTINGS.default_vision_height), SETTINGS.vision_max_width))
+        res = self.engine.render_segmentation(camera, w, h)
+        seg = res["segmentation"]
+        obj_ids = seg[:, :, 0]
+        uniq, cnts = np.unique(obj_ids, return_counts=True)
+        counts = {str(int(k)): int(v) for k, v in zip(uniq, cnts) if int(k) >= 0}
+        labels = {str(k): v for k, v in res["labels"].items()}
+        out: dict[str, Any] = {
+            "camera": camera,
+            "width": res["width"],
+            "height": res["height"],
+            "sim_time": res.get("sim_time", 0.0),
+            "intrinsics": res["intrinsics"],
+            "labels": labels,
+            "counts": counts,
+        }
+        if include_image:
+            # 确定性伪彩色映射：同一 geom id 颜色稳定
+            vis = np.zeros((obj_ids.shape[0], obj_ids.shape[1], 3), dtype=np.uint8)
+            for gid in uniq:
+                ig = int(gid)
+                if ig < 0:
+                    continue
+                mask = obj_ids == ig
+                vis[mask, 0] = (ig * 67 + 41) % 210 + 35
+                vis[mask, 1] = (ig * 131 + 83) % 210 + 35
+                vis[mask, 2] = (ig * 197 + 19) % 210 + 35
+            out["seg_png_b64"] = _png_b64(vis)
+        return out
+
+    def vision_pointcloud(
+        self,
+        camera: str = "top_cam",
+        width: int | None = None,
+        height: int | None = None,
+        *,
+        stride: int = 4,
+        max_depth: float = 3.0,
+    ) -> dict[str, Any]:
+        """导出世界坐标系下的降采样彩色点云。"""
+        w = max(64, min(int(width or SETTINGS.default_vision_width), SETTINGS.vision_max_width))
+        h = max(48, min(int(height or SETTINGS.default_vision_height), SETTINGS.vision_max_width))
+        step = max(1, min(int(stride), 16))
+        pc = self.engine.render_pointcloud(
+            camera, w, h, stride=step, max_depth=max(0.2, min(float(max_depth), 10.0))
+        )
+        return {
+            "camera": pc["camera"],
+            "width": pc["width"],
+            "height": pc["height"],
+            "stride": pc["stride"],
+            "count": pc["count"],
+            "sim_time": pc["sim_time"],
+            "intrinsics": pc["intrinsics"],
+            "points": np.round(pc["points"], 4).tolist(),
+            "colors": pc["colors"].tolist(),
+        }
+
     def _tool_down_quat(self) -> np.ndarray:
         """构造"工具轴朝下、且尽量接近当前姿态"的末端四元数。
 
@@ -550,10 +688,7 @@ class Laboratory:
             vx = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
             r_align = np.eye(3) + vx + (vx @ vx) * ((1.0 - c) / (nv * nv))
         r_new = r_align @ mat
-        q = np.zeros(4)
-        import mujoco
-        mujoco.mju_mat2Quat(q, r_new.flatten())
-        return q
+        return mat_to_quat(r_new)
 
     def vision_pick(self, color: str | None = None, shape: str | None = None,
                     approach_h: float = 0.12, grasp_depth: float = 0.012,
@@ -1054,6 +1189,7 @@ class Laboratory:
         final_dist = float(np.linalg.norm(tcp0 - target))
         t_sim0 = float(self.engine.sim.snapshot()["sim_time"])
         t0 = time.time()
+        self.engine.set_debug_marker("rl_target", target.tolist())
         try:
             for i in range(max_steps):
                 snap = self.engine.sim.snapshot()
@@ -1088,6 +1224,7 @@ class Laboratory:
                     break
                 time.sleep(0.012)   # 让 3D 视图/状态推送跟得上，动作可见
         finally:
+            self.engine.clear_debug_marker("rl_target")
             self.engine.sim.set_paused(was_paused)
         replay = None
         if record and frames:

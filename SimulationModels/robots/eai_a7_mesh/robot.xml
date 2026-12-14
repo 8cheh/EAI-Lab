@@ -1,0 +1,126 @@
+<mujoco model="eai_a7_mesh">
+  <compiler angle="radian" autolimits="true" meshdir="meshes"/>
+  <default>
+    <default class="a7_arm">
+      <joint type="hinge" armature="0.06" damping="1.8" frictionloss="0.04"/>
+      <position kp="1800" kv="95" forcerange="-200 200"/>
+    </default>
+    <default class="a7_wrist">
+      <joint type="hinge" armature="0.08" damping="1.4" frictionloss="0.03"/>
+      <position kp="360" kv="18" forcerange="-60 60"/>
+    </default>
+    <default class="a7_grip">
+      <joint type="slide" armature="0.002" damping="2.0" frictionloss="0.02"/>
+      <position kp="1200" kv="30" forcerange="-32 32"/>
+    </default>
+    <default class="a7_visual">
+      <geom group="0" contype="0" conaffinity="0" density="0"/>
+    </default>
+    <default class="a7_collision">
+      <geom group="3" contype="1" conaffinity="13" density="1150" rgba="0.2 0.7 0.9 0.35"/>
+    </default>
+  </default>
+
+  <asset>
+    <texture name="a7_carbon_tex" type="2d" builtin="checker" width="64" height="64"
+             rgb1="0.16 0.20 0.26" rgb2="0.24 0.30 0.38"/>
+    <material name="a7_shell_white" rgba="0.90 0.92 0.95 1.0" metallic="0.55" roughness="0.26" specular="0.55"/>
+    <material name="a7_shell_accent" texture="a7_carbon_tex" texrepeat="2 2"
+              rgba="1.0 1.0 1.0 1.0" metallic="0.35" roughness="0.38" specular="0.45"/>
+    <material name="a7_dark_metal" rgba="0.18 0.21 0.26 1.0" metallic="0.65" roughness="0.34" specular="0.45"/>
+    <material name="a7_emerald" rgba="0.10 0.72 0.56 1.0" metallic="0.35" roughness="0.28" specular="0.50"/>
+    <material name="a7_finger_mat" rgba="0.16 0.18 0.21 1.0" metallic="0.15" roughness="0.72" specular="0.25"/>
+
+    <mesh name="a7_base_mesh" file="base_shell.obj"/>
+    <mesh name="a7_turret_mesh" file="turret_shell.obj"/>
+    <mesh name="a7_upper_arm_mesh" file="upper_arm_shell.obj"/>
+    <mesh name="a7_forearm_mesh" file="forearm_shell.obj"/>
+    <mesh name="a7_wrist_mesh" file="wrist_housing.obj"/>
+  </asset>
+
+  <worldbody>
+    <body name="a7_base" pos="0 0 0">
+      <geom name="a7_base_vis" class="a7_visual" type="mesh" mesh="a7_base_mesh" material="a7_dark_metal"/>
+      <geom name="a7_base_col" class="a7_collision" type="cylinder" size="0.092 0.058" pos="0 0 0.058"/>
+
+      <body name="a7_link1" pos="0 0 0.115">
+        <joint name="A7_J1" class="a7_arm" axis="0 0 1" range="-2.96706 2.96706"/>
+        <geom name="a7_l1_vis" class="a7_visual" type="mesh" mesh="a7_turret_mesh" material="a7_shell_white"/>
+        <geom name="a7_l1_cap" class="a7_visual" type="ellipsoid" size="0.064 0.050 0.042" pos="0 0 0.130" material="a7_emerald"/>
+        <geom name="a7_l1_col" class="a7_collision" type="cylinder" size="0.068 0.065" pos="0 0 0.068"/>
+
+        <body name="a7_link2" pos="0 0 0.135">
+          <joint name="A7_J2" class="a7_arm" axis="0 1 0" range="-2.44346 1.57080"/>
+          <geom name="a7_l2_vis" class="a7_visual" type="mesh" mesh="a7_upper_arm_mesh" material="a7_shell_white"/>
+          <geom name="a7_l2_col" class="a7_collision" type="capsule" size="0.044 0.105" pos="0 0 0.140"/>
+
+          <body name="a7_link3" pos="0 0 0.280">
+            <joint name="A7_J3" class="a7_arm" axis="0 0 1" range="-2.96706 2.96706"/>
+            <geom name="a7_l3_vis" class="a7_visual" type="sphere" size="0.045" pos="0 0 0" material="a7_shell_accent"/>
+            <geom name="a7_l3_col" class="a7_collision" type="sphere" size="0.044" pos="0 0 0"/>
+
+            <body name="a7_link4" pos="0 0 0.060">
+              <joint name="A7_J4" class="a7_arm" axis="0 1 0" range="-2.61799 2.61799"/>
+              <geom name="a7_l4_vis" class="a7_visual" type="mesh" mesh="a7_forearm_mesh" material="a7_shell_white"/>
+              <geom name="a7_l4_col" class="a7_collision" type="capsule" size="0.036 0.095" pos="0 0 0.120"/>
+
+              <body name="a7_link5" pos="0 0 0.240">
+                <joint name="A7_J5" class="a7_wrist" axis="0 0 1" range="-3.14159 3.14159"/>
+                <geom name="a7_l5_vis" class="a7_visual" type="mesh" mesh="a7_wrist_mesh" material="a7_shell_accent"/>
+                <geom name="a7_l5_col" class="a7_collision" type="cylinder" size="0.030 0.040" pos="0 0 0.042"/>
+
+                <body name="a7_link6" pos="0 0 0.085">
+                  <joint name="A7_J6" class="a7_wrist" axis="0 1 0" range="-2.09440 2.09440"/>
+                  <geom name="a7_l6_vis" class="a7_visual" type="sphere" size="0.030" pos="0 0 0" material="a7_emerald"/>
+                  <geom name="a7_l6_neck" class="a7_visual" type="cylinder" size="0.022 0.026" pos="0 0 0.026" material="a7_dark_metal"/>
+                  <geom name="a7_l6_col" class="a7_collision" type="capsule" size="0.026 0.022" pos="0 0 0.024"/>
+
+                  <body name="a7_link7" pos="0 0 0.055">
+                    <joint name="A7_J7" class="a7_wrist" axis="0 0 1" range="-3.14159 3.14159"/>
+                    <geom name="a7_l7_flange" class="a7_visual" type="cylinder" size="0.030 0.011" pos="0 0 0.008" material="a7_dark_metal"/>
+                    <geom name="a7_palm_vis" class="a7_visual" type="box" size="0.052 0.020 0.012" pos="0 0 0.022" material="a7_shell_white"/>
+                    <geom name="a7_palm_col" class="a7_collision" type="box" size="0.052 0.020 0.012" pos="0 0 0.022"/>
+                    <site name="tcp" pos="0 0 0.058" size="0.007" rgba="0.1 0.9 0.3 0.9"/>
+                    <camera name="wrist_cam" pos="0 -0.060 0.030" quat="0 1 0 0" fovy="52"/>
+
+                    <body name="a7_finger_left" pos="-0.034 0 0.034">
+                      <joint name="A7_FL" class="a7_grip" axis="1 0 0" range="0 0.028"/>
+                      <geom name="a7_fl_geo" type="box" size="0.006 0.017 0.030" pos="0 0 0.030"
+                            material="a7_finger_mat" mass="0.028" contype="1" conaffinity="13" friction="2.0 0.05 0.001"/>
+                    </body>
+                    <body name="a7_finger_right" pos="0.034 0 0.034">
+                      <joint name="A7_FR" class="a7_grip" axis="-1 0 0" range="0 0.028"/>
+                      <geom name="a7_fr_geo" type="box" size="0.006 0.017 0.030" pos="0 0 0.030"
+                            material="a7_finger_mat" mass="0.028" contype="1" conaffinity="13" friction="2.0 0.05 0.001"/>
+                    </body>
+                  </body>
+                </body>
+              </body>
+            </body>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+
+  <contact>
+    <exclude body1="a7_link2" body2="a7_link4"/>
+    <exclude body1="a7_link4" body2="a7_link6"/>
+  </contact>
+
+  <equality>
+    <joint name="a7_eq_gripper" joint1="A7_FL" joint2="A7_FR" solref="0.008 1"/>
+  </equality>
+
+  <actuator>
+    <position name="act_A7_J1" class="a7_arm" joint="A7_J1" ctrlrange="-2.96706 2.96706"/>
+    <position name="act_A7_J2" class="a7_arm" joint="A7_J2" ctrlrange="-2.44346 1.57080"/>
+    <position name="act_A7_J3" class="a7_arm" joint="A7_J3" ctrlrange="-2.96706 2.96706"/>
+    <position name="act_A7_J4" class="a7_arm" joint="A7_J4" ctrlrange="-2.61799 2.61799"/>
+    <position name="act_A7_J5" class="a7_wrist" joint="A7_J5" ctrlrange="-3.14159 3.14159"/>
+    <position name="act_A7_J6" class="a7_wrist" joint="A7_J6" ctrlrange="-2.09440 2.09440"/>
+    <position name="act_A7_J7" class="a7_wrist" joint="A7_J7" ctrlrange="-3.14159 3.14159"/>
+    <position name="act_A7_FL" class="a7_grip" joint="A7_FL" ctrlrange="0 0.028"/>
+    <position name="act_A7_FR" class="a7_grip" joint="A7_FR" ctrlrange="0 0.028"/>
+  </actuator>
+</mujoco>
