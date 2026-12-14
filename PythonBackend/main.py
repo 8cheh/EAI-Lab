@@ -31,7 +31,19 @@ def main() -> int:
     parser.add_argument("--no-realtime", action="store_true",
                         help="不使用实时节拍（仿真尽可能快地推进）")
     parser.add_argument("--log-level", default="info")
+    parser.add_argument(
+        "--allow-remote", action="store_true",
+        help="允许绑定非回环地址（本服务无鉴权，仅用于受控局域网；默认拒绝）")
     args = parser.parse_args()
+
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    if args.host not in loopback and not args.allow_remote:
+        print(
+            f"拒绝绑定非本机地址 {args.host!r}：后端无鉴权。"
+            "若确需对外监听，请显式加上 --allow-remote。",
+            file=sys.stderr,
+        )
+        return 2
 
     SETTINGS.host = args.host
     SETTINGS.port = args.port

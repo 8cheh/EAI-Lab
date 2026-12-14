@@ -340,8 +340,10 @@ func _show_png(rect: TextureRect, b64: String) -> String:
 	var img := Image.new()
 	var err := img.load_png_from_buffer(raw)
 	if err != OK:
+		err = img.load_jpg_from_buffer(raw)
+	if err != OK:
 		rect.texture = null
-		return "PNG 解码失败（错误码 %d）" % err
+		return "图像解码失败（PNG/JPEG，错误码 %d）" % err
 	var tex := ImageTexture.create_from_image(img)
 	if tex == null:
 		rect.texture = null

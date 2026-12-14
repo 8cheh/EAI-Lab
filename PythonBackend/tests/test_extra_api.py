@@ -321,9 +321,9 @@ def test_scene_object_crud_and_presets(env: SimpleNamespace):
     err = _err(r)
     assert err["code"] == "bad_argument" and "未知操作" in err["message"], err
 
-    # 不存在的 object_id 删除 → 400 not_found
+    # 不存在的 object_id 删除 → 404 not_found
     r = _post(client, "/api/scene/object", {"op": "remove", "object_id": "no-such-id"})
-    assert r.status_code == 400, r.text
+    assert r.status_code == 404, r.text
     err = _err(r)
     assert err["code"] == "not_found" and CHINESE_RE.search(err["message"]), err
 
@@ -823,7 +823,7 @@ def test_flow_save_run_delete_and_unreachable(env: SimpleNamespace):
     assert CHINESE_RE.search(bad["error"]), bad["error"]
     assert "IK" in bad["error"] or "笛卡尔" in bad["error"], bad["error"]
 
-    # DELETE 后 GET 报错（当前实现返回 400 + not_found，而不是 404）
+    # DELETE 后 GET 报错（404 + not_found）
     r = _delete(client, f"/api/flows/{name}")
     assert r.status_code == 200, r.text
     assert r.json()["result"]["deleted"] is True

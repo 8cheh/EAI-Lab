@@ -128,11 +128,24 @@ class ScriptRunner:
         t_out.start()
         t_err.start()
         timed_out = False
+        oom = False
+        mem_limit = max(64, int(SETTINGS.script_max_memory_mb)) * 1024 * 1024
         while proc.poll() is None:
             if time.time() > deadline:
                 timed_out = True
                 self._terminate(proc)
                 break
+            try:
+                import psutil
+                rss = psutil.Process(proc.pid).memory_info().rss
+                if rss > mem_limit:
+                    oom = True
+                    self._emit({"stream": "system",
+                                "line": f"脚本内存超限（>{SETTINGS.script_max_memory_mb} MB），已终止"})
+                    self._terminate(proc)
+                    break
+            except Exception:
+                pass
             time.sleep(0.05)
         code = proc.wait()
         t_out.join(timeout=1.0)
@@ -147,18 +160,25 @@ class ScriptRunner:
                 self._state = "stopped"
                 self._last_error = "用户手动停止"
             else:
-                self._state = "timeout" if timed_out else ("done" if code == 0 else "failed")
                 if timed_out:
+                    self._state = "timeout"
                     self._last_error = f"脚本超时（>{effective_timeout:.1f} s）已被强制结束"
-                elif code != 0:
-                    self._last_error = f"脚本退出码 {code}"
+                elif oom:
+                    self._state = "failed"
+                    self._last_error = f"脚本内存超限（>{SETTINGS.script_max_memory_mb} MB）"
+                else:
+                    self._state = "done" if code == 0 else "failed"
+                    if code != 0:
+                        self._last_error = f"脚本退出码 {code}"
         if user_stopped:
             self._emit_done_once({"stream": "system", "line": "脚本已被用户停止", "done": True,
                                   "exit_code": code, "state": "stopped"})
         else:
+            line = ("脚本超时，已强制结束" if timed_out
+                    else ("脚本内存超限，已终止" if oom else f"脚本结束，退出码 {code}"))
             self._emit_done_once({
                 "stream": "system",
-                "line": ("脚本超时，已强制结束" if timed_out else f"脚本结束，退出码 {code}"),
+                "line": line,
                 "done": True,
                 "exit_code": code,
                 "state": self._state,

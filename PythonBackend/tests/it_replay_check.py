@@ -1,5 +1,6 @@
-﻿import json, urllib.request
-B="http://127.0.0.1:8765"
+import os
+import json, urllib.request
+B=f"http://127.0.0.1:{os.environ.get('EAI_PORT', '8765')}"
 def get(p): return json.loads(urllib.request.urlopen(B+p, timeout=60).read())
 rl=get("/api/replays"); print("replays:", [(r["id"], r["n_frames"]) for r in rl][:4])
 rid=rl[0]["id"]

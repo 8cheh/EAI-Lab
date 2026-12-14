@@ -128,6 +128,7 @@ var _quest_time: float = 0.0
 var _quest_busy: bool = false
 var _quest_expanded := false
 var _perf_poll_accum: float = 0.0
+var _applied_low_end: bool = false
 var _tab_fade: Tween = null
 var _conn_connected := false
 var _conn_error := ""
@@ -138,6 +139,7 @@ func _ready() -> void:
 	theme = UiKit.make_theme()
 	_build_ui()
 	AppState.state_changed.connect(_on_state)
+	AppState.settings_changed.connect(_on_settings)
 	AppState.model_changed.connect(_on_model)
 	AppState.logs_changed.connect(_on_logs)
 	AppState.replay_frame_requested.connect(_on_replay_frame)
@@ -152,6 +154,8 @@ func _ready() -> void:
 	# 补一次：若 hello / model 在 _build_ui 期间就已到达，信号不会重放，
 	# 这里按已有 AppState.model 建一次 3D 场景（与 control_tab 的补数据做法一致），
 	# 避免偶发的「3D 视图空白」。
+	if not AppState.settings.is_empty():
+		_on_settings(AppState.settings)
 	if not AppState.model.is_empty():
 		_on_model(AppState.model)
 	# 诊断/验收用：EAI_SHOT=<png 路径> 时延迟若干秒截图并退出；EAI_SHOT_TAB 选择标签页序号
@@ -760,6 +764,34 @@ func _goto_tab(idx: int) -> void:
 
 
 # ================================================================== 事件
+## 后端 low_end_mode 变化（hello / 轮询 /api/perf）时切换 3D 画质档位。
+func _on_settings(settings: Dictionary) -> void:
+	if not settings.has("low_end_mode"):
+		return
+	var low_end := bool(settings.get("low_end_mode", false))
+	if low_end == _applied_low_end:
+		return
+	_applied_low_end = low_end
+	_apply_viewport_profile(low_end)
+	if lab_view != null and lab_view.has_method("apply_performance_profile"):
+		lab_view.apply_performance_profile(low_end)
+		if gi_option != null and lab_view.has_method("gi_quality"):
+			gi_option.selected = lab_view.gi_quality()
+
+
+func _apply_viewport_profile(low_end: bool) -> void:
+	if viewport == null:
+		return
+	if low_end:
+		viewport.msaa_3d = Viewport.MSAA_DISABLED
+		viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_DISABLED
+		viewport.render_target_update_mode = SubViewport.UPDATE_WHEN_VISIBLE
+	else:
+		viewport.msaa_3d = Viewport.MSAA_4X
+		viewport.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA
+		viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
+
+
 func _on_model(model: Dictionary) -> void:
 	if lab_view != null and model.has("display"):
 		lab_view.build(model.get("display", {}), model.get("scene", {}))
@@ -953,6 +985,8 @@ func _refresh_perf() -> void:
 		res = r.get("result", {})
 	else:
 		return
+	if res.has("low_end_mode"):
+		AppState.update_low_end_mode(bool(res.get("low_end_mode", false)))
 	if perf_label != null and res.has("memory_mb"):
 		perf_label.text = "后端 %.0f MB · %d 线程" % [float(res.get("memory_mb", 0.0)),
 			int(res.get("threads", 0))]

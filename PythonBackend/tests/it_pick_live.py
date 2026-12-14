@@ -1,4 +1,4 @@
-﻿import numpy as np
+import numpy as np
 from app.userapi.robotics_api import robot, RobotError
 print("home tcp:", [round(v,3) for v in robot.tcp()["pos"]])
 dets = robot.detect(camera="top_cam")

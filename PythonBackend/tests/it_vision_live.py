@@ -1,4 +1,4 @@
-﻿import sys, json, numpy as np
+import sys, json, numpy as np
 from app.userapi.robotics_api import robot, RobotError
 
 print("health:", robot._get("/api/health")["status"])

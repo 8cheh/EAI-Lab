@@ -5,6 +5,7 @@ extends Node
 signal state_changed(state: Dictionary)
 signal model_changed(model: Dictionary)
 signal scene_changed(scene: Dictionary)
+signal settings_changed(settings: Dictionary)
 signal logs_changed()
 signal replay_frame_requested(frame: Dictionary)
 signal replay_mode_changed(active: bool)
@@ -31,8 +32,19 @@ func _on_hello(payload: Dictionary) -> void:
 	model = robot
 	scene = robot.get("scene", {})
 	settings = payload.get("settings", {})
+	settings_changed.emit(settings)
 	model_changed.emit(model)
 	scene_changed.emit(scene)
+
+func low_end_mode() -> bool:
+	return bool(settings.get("low_end_mode", false))
+
+## /api/perf、/api/settings 等 REST 返回里带有 low_end_mode 时，同步进 settings 并通知画质档位切换。
+func update_low_end_mode(low_end: bool) -> void:
+	if settings.has("low_end_mode") and bool(settings["low_end_mode"]) == low_end:
+		return
+	settings["low_end_mode"] = low_end
+	settings_changed.emit(settings)
 
 func _on_state(data: Dictionary) -> void:
 	state = data

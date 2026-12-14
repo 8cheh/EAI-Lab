@@ -63,11 +63,14 @@ class Settings:
         self.apply_low_end_mode(self.low_end_mode)
 
     def apply_low_end_mode(self, low: bool) -> None:
-        """统一切换低配模式的实际参数（状态频率 + 默认视觉分辨率）。"""
+        """统一切换低配模式的实际参数（状态频率 + 默认视觉分辨率 + 训练线程）。"""
         self.low_end_mode = bool(low)
         self.state_hz = 15.0 if low else 30.0
         self.default_vision_width = 240 if low else 320
         self.default_vision_height = 180 if low else 240
+        # 低配固定 2 线程；高配用声明值（仍可被环境覆盖）
+        if low:
+            self.training_threads = 2
 
 
 SETTINGS = Settings()

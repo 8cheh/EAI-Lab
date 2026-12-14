@@ -1,4 +1,5 @@
-﻿"""后端鲁棒性混沌测试：异常输入、错误类型、并发、WS 畸形消息。
+import os
+"""后端鲁棒性混沌测试：异常输入、错误类型、并发、WS 畸形消息。
 
 只调用真实运行中的后端（默认 8765），记录非 2xx/500/非 JSON 响应，不修改数据。
 """
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import websockets
 
-BASE = "http://127.0.0.1:8765"
+BASE = f"http://127.0.0.1:{os.environ.get('EAI_PORT', '8765')}"
 issues: list[str] = []
 ok = 0
 

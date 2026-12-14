@@ -1,5 +1,6 @@
-﻿import json, urllib.request
-B="http://127.0.0.1:8765"
+import os
+import json, urllib.request
+B=f"http://127.0.0.1:{os.environ.get('EAI_PORT', '8765')}"
 def post(p,b,t=180):
     r=urllib.request.Request(B+p, data=json.dumps(b).encode(), headers={"Content-Type":"application/json"})
     return json.loads(urllib.request.urlopen(r, timeout=t).read())

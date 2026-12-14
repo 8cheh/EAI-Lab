@@ -111,6 +111,12 @@ var _debug_trail := false       # EAI_TRAIL_DEBUG 只在初始化时读一次
 # 0 = 关闭（Compatibility / 低配），1 = 均衡（默认），2 = 高画质。
 var _gi_quality := 1
 var _env: Environment
+var _sun: DirectionalLight3D
+var _low_end := false
+var _contact_shadows_on := true   # 无 SSAO 时才需要软接触阴影；SSAO 开启时由它负责
+var _last_scene: Dictionary = {}
+var _geom_mat_cache: Dictionary = {}   # "材质名|rgba" -> StandardMaterial3D
+var _props_disabled_env := false
 
 func _ready() -> void:
 	# 允许 EAI_GI=0/1/2 覆盖默认画质；默认均衡（1）。Compatibility 渲染器下自动降级。
@@ -118,6 +124,7 @@ func _ready() -> void:
 	if eai_gi != "":
 		_gi_quality = clampi(int(eai_gi), 0, 2)
 	_debug_trail = OS.get_environment("EAI_TRAIL_DEBUG") != ""
+	_props_disabled_env = OS.get_environment("EAI_NO_PROPS") == "1"
 	_setup_environment()
 	_setup_lights()
 	_setup_camera()
@@ -135,6 +142,7 @@ func _ready() -> void:
 	_shadow_root = Node3D.new()
 	_shadow_root.name = "ContactShadows"
 	add_child(_shadow_root)
+	_refresh_contact_shadow_flag()
 
 func _setup_trail() -> void:
 	# 末端轨迹：一串发光小球（MultiMesh 一次 draw call），让"机械臂在动"一眼可见。
@@ -471,7 +479,7 @@ func _setup_props() -> void:
 	_props_root = Node3D.new()
 	_props_root.name = "DecorProps"
 	add_child(_props_root)
-	if OS.get_environment("EAI_NO_PROPS") == "1":
+	if _props_disabled_env:
 		return
 	for def in PROP_DEFS:
 		_spawn_prop(def)
@@ -583,6 +591,7 @@ func build(display: Dictionary, scene: Dictionary) -> void:
 		child.queue_free()
 	body_nodes.clear()
 	body_specs = display.get("bodies", [])
+	_last_scene = scene
 	for spec in body_specs:
 		var body_name := str(spec.get("name", ""))
 		if body_name == "":
@@ -658,11 +667,18 @@ func _make_geom(g: Dictionary) -> MeshInstance3D:
 	mi.mesh = mesh
 	mi.name = str(g.get("name", "geom"))
 	var rgba: Array = g.get("rgba", [0.8, 0.8, 0.8, 1.0])
+	var mat_name := str(g.get("material", ""))
+	# 材质外观只由（材质名, rgba）决定：相同组合共用一个实例，减少材质/着色器变体与显存。
+	var mat_key := "%s|%s|%s|%s|%s" % [mat_name, str(rgba[0]), str(rgba[1]), str(rgba[2]), str(rgba[3])]
+	var cached: StandardMaterial3D = _geom_mat_cache.get(mat_key, null)
+	if cached != null:
+		mi.material_override = cached
+		_place_geom(mi, g, t)
+		return mi
 	var mat := StandardMaterial3D.new()
 	mat.albedo_color = Color(float(rgba[0]), float(rgba[1]), float(rgba[2]), float(rgba[3]))
 	mat.roughness = 0.55
 	mat.metallic = 0.05
-	var mat_name := str(g.get("material", ""))
 	if mat_name == "mat_arm":
 		# 铝合金外壳：高金属度 + 清漆，深色背景下立体感明显
 		mat.albedo_color = Color(0.84, 0.87, 0.91)
@@ -696,7 +712,12 @@ func _make_geom(g: Dictionary) -> MeshInstance3D:
 	if float(rgba[3]) < 0.99:
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_geom_mat_cache[mat_key] = mat
 	mi.material_override = mat
+	_place_geom(mi, g, t)
+	return mi
+
+func _place_geom(mi: MeshInstance3D, g: Dictionary, t: String) -> void:
 	var p: Array = g.get("pos", [0, 0, 0])
 	var q: Array = g.get("quat", [1, 0, 0, 0])
 	var local_pos := Vector3(float(p[0]), float(p[1]), float(p[2]))
@@ -708,7 +729,6 @@ func _make_geom(g: Dictionary) -> MeshInstance3D:
 		mesh_to_mj = Basis(Vector3(1, 0, 0), PI / 2.0)
 	var basis_g := MJ_BASIS * Basis(local_quat) * mesh_to_mj
 	mi.transform = Transform3D(basis_g, MJ_BASIS * local_pos)
-	return mi
 
 func _shadow_mat() -> ShaderMaterial:
 	if _shadow_material == null:
@@ -740,6 +760,8 @@ func _rebuild_contact_shadows(scene: Dictionary) -> void:
 		child.queue_free()
 	_shadow_nodes.clear()
 	_shadow_radii.clear()
+	if not _contact_shadows_on:
+		return
 	# 机械臂底座固定阴影
 	var base_shadow := _make_shadow_quad(0.14)
 	base_shadow.position = Vector3(0.0, 0.0018, 0.0)
@@ -757,7 +779,7 @@ func _rebuild_contact_shadows(scene: Dictionary) -> void:
 		_shadow_radii["obj_" + oid] = radius
 
 func _update_contact_shadows(state: Dictionary) -> void:
-	if _shadow_nodes.is_empty():
+	if not _contact_shadows_on or _shadow_nodes.is_empty():
 		return
 	for b in state.get("bodies", []):
 		var bname := str(b.get("name", ""))
@@ -965,6 +987,58 @@ func _apply_gi_quality() -> void:
 			sdfgi_on, _env.sdfgi_cascades, _env.ssil_enabled])
 
 
+## SSAO 真正生效（Forward+ 且 Environment 里开启）时，接触暗影由它负责，不再叠加软阴影面片。
+func _ssao_active() -> bool:
+	return _env != null and _env.ssao_enabled \
+		and RenderingServer.get_current_rendering_method() == "forward_plus"
+
+
+func _refresh_contact_shadow_flag() -> void:
+	var want := not _ssao_active()
+	if want == _contact_shadows_on:
+		return
+	_contact_shadows_on = want
+	if _shadow_root == null:
+		return
+	if want:
+		if not _last_scene.is_empty():
+			_rebuild_contact_shadows(_last_scene)
+			_update_contact_shadows(last_state)
+	else:
+		for child in _shadow_root.get_children():
+			child.queue_free()
+		_shadow_nodes.clear()
+		_shadow_radii.clear()
+
+
+func is_low_end() -> bool:
+	return _low_end
+
+
+## 按后端 low_end_mode 切换画质档位：低配关闭 SSAO/SSR/Glow/SDFGI/软阴影并缩小阴影贴图、
+## 隐藏装饰道具；恢复时回到默认（SSAO/SSR/Glow 开，GI 均衡档，4096 阴影，PCSS）。
+## 视口侧（MSAA / 刷新模式）由 main.gd 负责。
+func apply_performance_profile(low_end: bool) -> void:
+	_low_end = low_end
+	if _env != null:
+		_env.ssao_enabled = not low_end
+		_env.ssr_enabled = not low_end
+		_env.glow_enabled = not low_end
+	# 环境变量 EAI_GI 只在启动时覆盖默认值，低配档强制关闭 GI，恢复时回到均衡档。
+	if low_end:
+		_gi_quality = 0
+	else:
+		var eai_gi := OS.get_environment("EAI_GI")
+		_gi_quality = clampi(int(eai_gi), 0, 2) if eai_gi != "" else 1
+	_apply_gi_quality()
+	RenderingServer.directional_shadow_atlas_set_size(1024 if low_end else 4096, true)
+	if _sun != null:
+		_sun.set("light_angular_distance", 0.0 if low_end else 0.35)
+	if _props_root != null:
+		_props_root.visible = not low_end and not _props_disabled_env
+	_refresh_contact_shadow_flag()
+
+
 ## 由 UI 的“光影画质”控件调用；返回当前档位。
 func set_gi_quality(level: int) -> int:
 	_gi_quality = clampi(level, 0, 2)
@@ -997,6 +1071,7 @@ func _setup_lights() -> void:
 	sun.directional_shadow_blend_splits = true
 	# PCSS 软阴影（Forward+）：光源有面积，阴影边缘更自然
 	sun.set("light_angular_distance", 0.35)
+	_sun = sun
 	add_child(sun)
 	# 补光：从相反方向压暗阴影，避免死黑
 	var fill := DirectionalLight3D.new()

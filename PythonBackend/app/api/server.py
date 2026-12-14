@@ -31,8 +31,10 @@ logger = logging.getLogger("eai.api")
 # ------------------------------------------------------------------ 错误
 def _err(exc: Exception) -> JSONResponse:
     if isinstance(exc, LabError):
-        return JSONResponse(status_code=400, content={
-            "ok": False, "error": {"message": str(exc), "code": exc.code, "detail": exc.detail}})
+        code = exc.code or "lab_error"
+        status = 404 if code == "not_found" else (409 if code == "conflict" else 400)
+        return JSONResponse(status_code=status, content={
+            "ok": False, "error": {"message": str(exc), "code": code, "detail": exc.detail}})
     if isinstance(exc, (ValueError, KeyError, TypeError)):
         # 参数/类型错误：给用户看得懂的中文，同时保留原始信息便于排查
         return JSONResponse(status_code=400, content={
@@ -477,9 +479,13 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     # --------------------------------------------------------------- 视觉
     @app.get("/api/vision/capture")
     def vision_capture(request: Request, camera: str = "top_cam", width: int | None = None,
-                       height: int | None = None, detect: bool = True):
+                       height: int | None = None, detect: bool = True,
+                       include_image: bool = True, include_depth_image: bool = True,
+                       image_format: str = "jpeg"):
         try:
-            return _ok(L(request).vision_capture(camera, width, height, detect=detect))
+            return _ok(L(request).vision_capture(
+                camera, width, height, detect=detect, include_image=include_image,
+                include_depth_image=include_depth_image, image_format=image_format))
         except Exception as exc:
             return _err(exc)
 

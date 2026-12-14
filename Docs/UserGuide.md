@@ -397,7 +397,7 @@ Benchmark 会先装载对应场景预设并物理静置 60 步，再开始计时
 
 ### 6.1 课程：4 阶段 16 课
 
-课程定义在 `PythonBackend\app\tasks\curriculum.py`，通过 `GET /api/courses` 查看、`POST /api/courses/{id}/check` 重新判定。**当前客户端没有课程标签页**，用 PowerShell 查看：
+课程定义在 `PythonBackend\app\tasks\curriculum.py`，通过 `GET /api/courses` 查看、`POST /api/courses/{id}/check` 重新判定。客户端在「实验数据」页提供课程子页；也可用 PowerShell 查看：
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8765/api/courses | ConvertTo-Json -Depth 6

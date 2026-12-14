@@ -4,7 +4,7 @@
 
 * 数据来自 :func:`app.learning.dataset.load_episodes` 解析的真实示教文件；
   每个 epoch 都执行真实前向、反向、优化器更新与验证集前向。
-* 全程 CPU，``torch.set_num_threads(2)``，对低配置机器友好。
+* 全程 CPU，``torch.set_num_threads(max(1, int(SETTINGS.training_threads)))``，对低配置机器友好。
 * ``start()`` 立即返回，训练在 daemon 线程中进行；``stop()`` 只是“请求停止”，
   线程会在当前 mini-batch 结束后安全退出。
 * 所有共享状态由 ``threading.RLock`` 保护；``status()`` 返回可 JSON 序列化的
@@ -28,6 +28,7 @@ from torch import nn
 
 from .dataset import Normalizer, build_arrays, load_episodes, split_train_val
 from .model import BCPolicy, save_policy
+from ..config import SETTINGS
 
 logger = logging.getLogger(__name__)
 
@@ -164,9 +165,9 @@ class BCTrainer:
 
         # CPU 低配置友好：固定 2 个线程
         try:
-            torch.set_num_threads(2)
+            torch.set_num_threads(max(1, int(SETTINGS.training_threads)))
         except (RuntimeError, ValueError):  # pragma: no cover - 某些受限运行时
-            logger.warning("torch.set_num_threads(2) 失败，继续使用默认线程数")
+            logger.warning("torch.set_num_threads(%s) 失败，继续使用默认线程数", SETTINGS.training_threads)
         self._device = torch.device("cpu")
 
         self._lock = threading.RLock()
@@ -580,7 +581,7 @@ class BCTrainer:
     def _next_model_path(self) -> Path:
         model_dir = self.config["model_dir"]
         if model_dir is None:
-            from ..config import MODEL_DIR  # 延迟导入：环境变量可在导入前覆盖
+            from ..config import SETTINGS, MODEL_DIR  # 延迟导入：环境变量可在导入前覆盖
             directory = Path(MODEL_DIR)
         else:
             directory = Path(model_dir).expanduser()

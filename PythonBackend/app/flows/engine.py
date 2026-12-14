@@ -139,6 +139,29 @@ class FlowEngine:
                 errors.append(f"连线起点不存在：{e.get('from')}")
             if e.get("to") not in ids:
                 errors.append(f"连线终点不存在：{e.get('to')}")
+        # 从 start 出发的可达性（忽略条件边语义，只看拓扑）
+        if "start" in types and not errors:
+            start_ids = [n["id"] for n in nodes if n.get("type") == "start" and isinstance(n.get("id"), str)]
+            adj: dict[str, list[str]] = {i: [] for i in ids}
+            for e in edges:
+                frm, to = e.get("from"), e.get("to")
+                if frm in adj and to in ids:
+                    adj[frm].append(to)
+            seen: set[str] = set()
+            stack = list(start_ids)
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                stack.extend(adj.get(cur, []))
+            unreachable = [n.get("id") for n in nodes
+                           if isinstance(n.get("id"), str) and n["id"] not in seen]
+            if unreachable:
+                errors.append("以下节点从开始节点不可达：" + ", ".join(unreachable[:8]))
+            end_ids = [n["id"] for n in nodes if n.get("type") == "end" and isinstance(n.get("id"), str)]
+            if end_ids and not any(eid in seen for eid in end_ids):
+                errors.append("结束节点从开始节点不可达")
         return errors
 
     # ------------------------------------------------------------ 执行

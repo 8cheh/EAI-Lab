@@ -332,7 +332,7 @@ $env:PYTHONPATH="PythonBackend"
 
 本机实测输出（2026-11-20 00:06）：`75 passed, 2 warnings in 16.29s`（退出码 0）。测试不需要启动后端，也不占用 8765 端口（用 `TestClient` 在进程内跑 FastAPI 生命周期）。
 
-> **注意测试的副作用**：`tests\conftest.py` 已把 `get_db()` 单例重定向到 pytest 临时目录，自动回归测试（`test_*.py`）不再写入真实数据库；`pytest tests` 也只收集 `test_*.py`，`it_*.py` / `smoke_sim.py` 是需要真实后端的手动集成脚本，用 `python tests\it_xxx.py` 单独运行，它们仍可能写入真实 `Data\`。`tests\test_learning.py` 的真实训练默认把模型写到 `Data\models\`（不会登记进 `models` 表）。节点流程测试会在结束时删掉自己建的 `pytest_flow`。想要干净环境时先备份 `Data\`，跑完再按需清理。
+> **注意测试的副作用**：`tests\conftest.py` 已把 `get_db()` 以及 `MODEL_DIR`/`LOG_DIR`/`SCRIPT_DIR` 等可写目录重定向到 pytest 临时路径，自动回归测试（`test_*.py`）不再写入真实 `Data\`；`pytest tests` 只收集 `test_*.py`。`it_*.py` / `smoke_sim.py` 是手动集成脚本（可用环境变量 `EAI_PORT` 指定端口，默认 8765），仍可能写入真实 `Data\`。
 
 ---
 
