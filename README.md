@@ -340,6 +340,15 @@ wrist_cam 检测数: 5，定位中位 6.45 mm
 - [Poly Haven](https://polyhaven.com/) —— CC0 HDRI 与工业道具资产
 - FastAPI、uvicorn、OpenCV、NumPy 及 requirements.txt 中所有开源依赖
 
+## 贡献者
+
+GitHub 仓库主页的 Contributors 卡片只展示部分名单；这里列出当前完整贡献者名单，完整记录见 [GitHub Contributors](https://github.com/8cheh/EAI-Lab/graphs/contributors)：
+
+- [8cheh](https://github.com/8cheh)
+- [Chaos3773-ai](https://github.com/Chaos3773-ai)
+- [cursoragent](https://github.com/cursoragent)
+- [Copilot](https://github.com/apps/copilot-swe-agent)
+
 ## 许可证
 
 本项目以 [MIT License](LICENSE) 发布。仓库中的 CC0 资产（`GodotClient/assets/`）遵循其各自的 CC0 授权。
