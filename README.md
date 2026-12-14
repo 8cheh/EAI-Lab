@@ -116,7 +116,7 @@ EAI-Lab/
 │  │  ├─ tasks/                  6 个标准 Benchmark、4 阶段 16 课课程
 │  │  ├─ data/                   SQLite 11 张表 + 18 枚勋章
 │  │  └─ userapi/                用户脚本 API（urllib 调本机 REST）
-│  └─ tests/                     pytest 测试（110 个用例，11 个测试文件）
+│  └─ tests/                     pytest 测试（121 个用例，12 个 test_*.py；it_*.py 为手动集成脚本）
 ├─ GodotClient/
 │  ├─ project.godot              Godot 4.7 项目（Forward+、1600x900）
 │  ├─ main.tscn / main.gd        主界面：3D 子视口 + 11 标签页 + 状态栏
