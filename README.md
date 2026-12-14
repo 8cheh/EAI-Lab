@@ -2,7 +2,7 @@
 
 **Embodied AI Laboratory** —— 面向机器人教学与入门科研的 Windows 桌面应用。在一台普通笔记本上完成「机械臂控制 → 运动学与轨迹规划 → RGB-D 视觉 → 视觉引导抓取 → 示教采集 → 行为克隆训练 → 策略推理 → 回放分析」的完整闭环。所有状态、图像与数值都来自本机真实的 MuJoCo 物理仿真与真实 PyTorch 训练：不做动画演示，不伪造数据。
 
-简体中文界面，后端默认仅监听本机回环地址 `127.0.0.1:8765`，不依赖任何云服务。
+简体中文界面，后端默认仅监听本机回环地址 `127.0.0.1:8765`，不依赖任何云服务。硬件要求低，显卡加载不是必须的。
 
 ![License](https://img.shields.io/badge/License-MIT-green) ![Python](https://img.shields.io/badge/Python-3.12-blue) ![Godot](https://img.shields.io/badge/Godot-4.7-478CBF) ![MuJoCo](https://img.shields.io/badge/MuJoCo-4.0.1-orange) ![Platform](https://img.shields.io/badge/Platform-Windows-lightgrey)
 
