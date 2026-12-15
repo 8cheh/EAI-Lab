@@ -352,3 +352,7 @@ GitHub 仓库主页的 Contributors 卡片只展示部分名单；这里列出�
 ## 许可证
 
 本项目以 [MIT License](LICENSE) 发布。仓库中的 CC0 资产（`GodotClient/assets/`）遵循其各自的 CC0 授权。
+
+##说明
+
+已经被现在可怕的AI借过了，震惊瘫坐！大家当个教学项目玩玩吧。
