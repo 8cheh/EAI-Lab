@@ -50,8 +50,12 @@
 
 | type | 说明 |
 | --- | --- |
-| `hello` | 连接建立后立即发送：协议版本、机器人元数据、显示几何、设置 |
-| `state` | 仿真状态快照，默认 30 Hz（`data` 字段与 `/api/state` 相同） |
+| `hello` | 连接建立后立即发送：协议版本、`protocol_v2: true`、`scene_revision`、机器人元数据、DisplayModel v2、设置 |
+| `scene_model` | **v2 主动推送**：场景重建或切换机器人时立即广播 `{type:"scene_model", v:"2.0", revision, data:{robot,display,cameras,scene,scene_revision}}` |
+| `state` | 仿真状态快照（含 `scene_revision`、`server_ts`、`robot_profile`、`dof`、可选 `debug.contacts` 与 `debug_markers`） |
+| `debug` | **v2 调试标记更新**：`{type:"debug", v:"2.0", data:{type:"debug", markers:{trajectory?, rl_target?}, ts}}` |
+| `settings` | **v2 设置变更广播**：`POST /api/settings` 后推送 `{low_end_mode, state_hz, vision_width, vision_height}` |
+| `subscribe_ack` | 对客户端 `subscribe` 订阅配置的确认回执 |
 | `log` | 运行日志 `{level, source, message, sim_time}` |
 | `medal` | 新的勋章：`{key,name,category,description,icon,color,note}` |
 | `flow` | 节点执行状态：`{node_id,status,message,step,error}`，status ∈ running/done/error/finished/stopped |
@@ -67,21 +71,18 @@
  "settings":{"control_hz":100,"state_hz":15,"low_end_mode":true}}
 ```
 
-`display.bodies` 是渲染用几何清单（直接来自 MuJoCo 模型）：
-
-```json
-{"id":9,"name":"link2","parent":1,
- "geoms":[{"name":"l2_upper","type":"capsule","size":[0.045,0.13],"pos":[0,0,0.18],
-           "quat":[1,0,0,0],"rgba":[0.82,0.84,0.86,1],"contype":1}]}
-```
-
-前端每帧把 `state.bodies[].pos/quat` 直接应用到对应体节点即可（世界坐标）。
+`display`（`schema_version: 2`，向后兼容 v1 `bodies`）包含：
+- `scene_revision`、`robot_profile`
+- `bodies[]`：每个刚体带 `id / name / parent / role / static / pos / quat / geoms[]`；每个几何带 `type`（`box/sphere/capsule/cylinder/ellipsoid/plane/mesh`）、`size / pos / quat / group / is_visual / is_collision / rgba / material / pbr{metallic,roughness,specular,emission,tex_hash} / mesh_hash`
+- `meshes` / `textures`：按内容 SHA-256 哈希索引的资源清单（对应 `/api/assets/mesh/{hash}` 与 `/api/assets/texture/{hash}`）
+- `cameras[]` 与 `lights[]`：全部 MuJoCo 相机（含局部 `pos/quat/fovy/projection/intrinsics_320x240`）与灯光定义
 
 ### 2.2 客户端 → 服务端
 
 ```json
 {"type":"ping","id":1}
 {"type":"hello","v":"1.0","client":"godot"}
+{"type":"subscribe","dynamic_bodies_only":true,"debug":{"contacts":true,"frames":false,"trajectory":true}}
 {"type":"cmd","id":"c1","cmd":"robot.move_j","args":{"q":[0,0.9,2.0,0,0.24,0],"speed":1.0}}
 ```
 
@@ -99,7 +100,11 @@
 | --- | --- | --- |
 | GET | `/api/health` | 健康检查、版本、场景、特性开关 |
 | GET | `/api/state` | 状态快照 |
-| GET | `/api/robot/model` | 关节限制、连杆尺寸、相机内参、显示几何、当前场景 |
+| GET | `/api/robot/model` | 关节限制、连杆尺寸、相机内参、DisplayModel v2、当前场景与 `scene_revision` |
+| GET | `/api/robots` | 列出全部可用机器人配置（内置 `eai_a6` + `SimulationModels/robots/` 外部 MJCF/URDF 模型）及当前 `profile_id` |
+| POST | `/api/robot/load` | `{profile_id:"eai_a7_mesh"}` 或 `{path:"..."}` 在线热切换机器人模型并广播 WS `scene_model` |
+| GET | `/api/assets/mesh/{mesh_hash}` | 下载 `EAIM` v1 小端二进制网格（`Cache-Control: immutable`） |
+| GET | `/api/assets/texture/{tex_hash}` | 下载 PNG 纹理字节（`Cache-Control: immutable`） |
 | GET | `/api/perf` | 控制频率、内存/线程、低配置模式 |
 | GET | `/api/logs?limit=200` | 数据库中的历史日志 |
 | GET | `/api/events` | 本次会话日志（环形缓冲） |
@@ -132,8 +137,9 @@
 | --- | --- | --- | --- |
 | POST | `/api/kinematics/fk` | `{q?}` | 返回 pos/quat/euler/manipulability/condition |
 | POST | `/api/kinematics/ik` | `{position, euler?, quat?, seed?}` | 阻尼最小二乘；失败返回 `ik_failed` 且带 `reachable/singular/message` |
-| POST | `/api/plan/joint` | `{q, speed}` | 五次多项式轨迹摘要 |
-| POST | `/api/plan/cartesian` | `{position, euler?, speed}` | 逐点 IK 的笛卡尔轨迹摘要 |
+| POST | `/api/plan/joint` | `{q, speed}` | 五次多项式轨迹摘要（附降采样 `tcp_path` ≤64 点供 3D 预览） |
+| POST | `/api/plan/cartesian` | `{position, euler?, speed}` | 逐点 IK 的笛卡尔轨迹摘要（附 `tcp_path`） |
+| POST | `/api/plan/execute` | `{}` | 执行最近一次规划的完整轨迹 |
 
 ### 3.5 场景
 
@@ -153,6 +159,9 @@
 | GET | `/api/vision/detect?color=red&shape=cube` | 仅返回检测结果 |
 | POST | `/api/vision/pick` | `{color, shape, approach_h, camera}` 视觉引导抓取 |
 | POST | `/api/vision/servo` | `{color, shape, iterations, tolerance}` 简单视觉伺服：先抬到 0.20 m 安全高度做 xy 闭环，相机按 `top_cam → side_cam → wrist_cam` 自动回退；返回 `converged / lost_target / history[{iteration,error_m,camera}] / final_error_m / camera_used`；已推进若干轮后丢失目标会返回部分结果而不是 400 |
+| GET | `/api/vision/stream?camera=wrist_cam&width=320&height=240&mode=jpeg&channel=rgb&quality=80` | 低延迟实时相机画面流；默认单帧 `image/jpeg`（支持 `channel=rgb\|depth`），`mode=mjpeg` 时以 `multipart/x-mixed-replace` 持续推送 |
+| GET | `/api/vision/segmentation?camera=top_cam&include_image=true` | 返回 MuJoCo 实例分割掩膜与可见实体清单（按 `geom` id/name/role 统计像素面积） |
+| GET | `/api/vision/pointcloud?camera=top_cam&stride=4&max_depth=3.0` | 返回世界坐标系降采样彩色点云（`points[N][3]` + `colors[N][3]`） |
 
 检测结果字段：
 

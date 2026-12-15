@@ -125,6 +125,9 @@ func _plan_joint() -> void:
 	var q: Array = []
 	for s in joint_inputs:
 		q.append(deg_to_rad(s.value))
+	var cur_js: Array = AppState.joints()
+	while q.size() < cur_js.size():
+		q.append(float((cur_js[q.size()] as Dictionary).get("pos", 0.0)))
 	var r: Dictionary = await Api.post_json("/api/plan/joint", {"q": q, "speed": joint_speed.value})
 	_on_plan(r, "关节轨迹")
 
@@ -151,6 +154,9 @@ func _on_plan(r: Dictionary, kind: String) -> void:
 		return
 	var res: Dictionary = r.get("result", {})
 	_last_plan = res
+	var tcp_path = res.get("tcp_path", [])
+	if typeof(tcp_path) == TYPE_ARRAY and (tcp_path as Array).size() >= 2:
+		AppState.set_local_debug_marker("trajectory", tcp_path)
 	var warns: Array = res.get("warnings", [])
 	plan_result.text = "%s已生成：时长 %.2f s，路点数 %d%s" % [
 		kind, float(res.get("duration", 0.0)), int(res.get("waypoints", 0)),

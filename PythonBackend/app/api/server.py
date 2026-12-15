@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import Body, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..config import SETTINGS
@@ -71,6 +71,10 @@ class WSHub:
         self._wake: asyncio.Event | None = None
         self._task: asyncio.Task | None = None
         self._lock = threading.Lock()
+        self._static_bodies_fn: Any = None
+
+    def set_static_bodies_provider(self, fn: Any) -> None:
+        self._static_bodies_fn = fn
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
         self.loop = loop
@@ -93,12 +97,72 @@ class WSHub:
         except Exception:
             return False
 
+    def any_debug_contacts_subscribed(self) -> bool:
+        for ws in list(self.clients):
+            sub = getattr(ws, "_eai_sub", None)
+            if isinstance(sub, dict) and bool((sub.get("debug") or {}).get("contacts", False)):
+                return True
+        return False
+
+    def _serialize_for_client(
+        self,
+        ws: WebSocket,
+        msg: dict[str, Any],
+        default_text: str,
+        static_names: set[str] | None,
+    ) -> str:
+        if msg.get("type") != "state" or not isinstance(msg.get("data"), dict):
+            return default_text
+        sub = getattr(ws, "_eai_sub", None)
+        if not isinstance(sub, dict):
+            # 旧版客户端默认不接收 debug 字段以保持完全向后兼容
+            if "debug" in msg["data"]:
+                trimmed = dict(msg)
+                d = dict(msg["data"])
+                d.pop("debug", None)
+                trimmed["data"] = d
+                return json.dumps(trimmed, ensure_ascii=False, default=str)
+            return default_text
+
+        dyn_only = bool(sub.get("dynamic_bodies_only", False))
+        want_contacts = bool((sub.get("debug") or {}).get("contacts", False))
+        has_debug = "debug" in msg["data"]
+        if not dyn_only and (want_contacts or not has_debug):
+            return default_text
+
+        d = dict(msg["data"])
+        if dyn_only and static_names:
+            d["bodies"] = [b for b in d.get("bodies", []) if b.get("name") not in static_names]
+        if not want_contacts and "debug" in d:
+            d.pop("debug", None)
+        out = dict(msg)
+        out["data"] = d
+        return json.dumps(out, ensure_ascii=False, default=str)
+
     async def _deliver(self, msg: dict[str, Any]) -> None:
         clients = list(self.clients)
         if not clients:
             return
-        text = json.dumps(msg, ensure_ascii=False, default=str)
-        results = await asyncio.gather(*(self._send_one(ws, text) for ws in clients))
+        default_text = json.dumps(msg, ensure_ascii=False, default=str)
+        static_names: set[str] | None = None
+        if msg.get("type") == "state" and self._static_bodies_fn is not None:
+            if any(
+                isinstance(getattr(ws, "_eai_sub", None), dict)
+                and bool(getattr(ws, "_eai_sub").get("dynamic_bodies_only", False))
+                for ws in clients
+            ):
+                try:
+                    static_names = self._static_bodies_fn()
+                except Exception:
+                    static_names = None
+
+        results = await asyncio.gather(*(
+            self._send_one(
+                ws,
+                self._serialize_for_client(ws, msg, default_text, static_names),
+            )
+            for ws in clients
+        ))
         for ws, ok in zip(clients, results):
             if not ok:
                 self.clients.discard(ws)
@@ -177,6 +241,7 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         loop = asyncio.get_running_loop()
         hub.attach(loop)
+        hub.set_static_bodies_provider(lab.engine.sim.static_body_names)
         app.state.lab = lab
         app.state.hub = hub
 
@@ -186,11 +251,27 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                            "ts": time.time(), "data": snap}, droppable=True)
 
         def on_event(evt: dict[str, Any]) -> None:
-            if evt.get("type") == "log":
+            etype = evt.get("type")
+            if etype == "log":
                 hub.broadcast({"type": "log", "v": SETTINGS.protocol_version, "data": evt})
+            elif etype == "debug":
+                hub.broadcast({"type": "debug", "v": "2.0", "data": evt})
+
+        def on_scene_changed(rev: int) -> None:
+            try:
+                model_payload = lab.robot_model()
+            except Exception:
+                return
+            hub.broadcast({
+                "type": "scene_model",
+                "v": "2.0",
+                "revision": int(rev),
+                "data": model_payload,
+            })
 
         lab.engine.add_state_listener(on_state)
         lab.engine.add_event_listener(on_event)
+        lab.engine.add_scene_listener(on_scene_changed)
 
         def on_medal(payload: dict[str, Any]) -> None:
             hub.broadcast({"type": "medal", "v": SETTINGS.protocol_version, "data": payload})
@@ -215,6 +296,7 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         finally:
             lab.engine.remove_state_listener(on_state)
             lab.engine.remove_event_listener(on_event)
+            lab.engine.remove_scene_listener(on_scene_changed)
             lab.medals.remove_listener(on_medal)
             lab.flows.remove_listener(on_flow)
             await hub.close_all()
@@ -280,6 +362,55 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     def robot_model(request: Request):
         return L(request).robot_model()
 
+    @app.get("/api/robots")
+    def list_robots(request: Request):
+        lab_ = L(request)
+        return {
+            "robots": lab_.list_robots(),
+            "current": lab_.engine.sim.profile.profile_id,
+        }
+
+    @app.post("/api/robot/load")
+    def load_robot(request: Request, payload: dict = Body(...)):
+        try:
+            key = payload.get("profile_id") or payload.get("path") or ""
+            if not str(key).strip():
+                raise LabError("需要提供 profile_id 或 path 参数", code="bad_argument")
+            return _ok(L(request).load_robot(str(key)))
+        except Exception as exc:
+            return _err(exc)
+
+    @app.get("/api/assets/mesh/{mesh_hash}")
+    def asset_mesh(request: Request, mesh_hash: str):
+        sim = L(request).engine.sim
+        blob = sim.asset_registry.get_mesh(mesh_hash)
+        if blob is None:
+            # 兜底触发一次导出以填充缓存（例如服务端冷启动后直接按哈希访问）
+            sim.display_model(scene_revision=L(request).engine.scene_revision)
+            blob = sim.asset_registry.get_mesh(mesh_hash)
+        if blob is None:
+            raise HTTPException(status_code=404, detail=f"mesh asset not found: {mesh_hash}")
+        return Response(
+            content=blob,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    @app.get("/api/assets/texture/{tex_hash}")
+    def asset_texture(request: Request, tex_hash: str):
+        sim = L(request).engine.sim
+        blob = sim.asset_registry.get_texture(tex_hash)
+        if blob is None:
+            sim.display_model(scene_revision=L(request).engine.scene_revision)
+            blob = sim.asset_registry.get_texture(tex_hash)
+        if blob is None:
+            raise HTTPException(status_code=404, detail=f"texture asset not found: {tex_hash}")
+        return Response(
+            content=blob,
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
     @app.get("/api/perf")
     def perf(request: Request):
         return L(request).perf()
@@ -309,9 +440,10 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     def robot_joint(request: Request, payload: dict = Body(...)):
         try:
             lab_ = L(request)
+            dof = lab_.engine.sim.binding.dof
             idx = int(payload.get("index", 0))
-            if not 0 <= idx <= 5:
-                raise LabError(f"关节索引必须在 0..5，收到 {idx}", code="bad_argument")
+            if not 0 <= idx < dof:
+                raise LabError(f"关节索引必须在 0..{dof - 1}，收到 {idx}", code="bad_argument")
             if "value" in payload:
                 q = lab_.engine.sim.joint_positions()
                 q[idx] = float(payload["value"])
@@ -518,6 +650,113 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                 iterations=int(payload.get("iterations", 4)),
                 tolerance=float(payload.get("tolerance", 0.01)),
                 camera=str(payload.get("camera", "top_cam"))))
+        except Exception as exc:
+            return _err(exc)
+
+    @app.get("/api/vision/stream")
+    async def vision_stream(
+        request: Request,
+        camera: str = "wrist_cam",
+        fps: float = 15.0,
+        width: int = 320,
+        height: int = 240,
+        mode: str = "jpeg",
+        channel: str = "rgb",
+        quality: int = 80,
+    ):
+        lab_ = L(request)
+        if mode == "mjpeg":
+            clamped_fps = max(1.0, min(float(fps), 30.0))
+            interval = 1.0 / clamped_fps
+
+            async def _gen():
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    t0 = time.monotonic()
+                    jpg, _ts = await asyncio.to_thread(
+                        lab_.vision_stream_frame,
+                        camera,
+                        width,
+                        height,
+                        quality=quality,
+                        channel=channel,
+                    )
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        b"Content-Length: " + str(len(jpg)).encode("ascii") + b"\r\n\r\n"
+                        + jpg + b"\r\n"
+                    )
+                    sleep_s = interval - (time.monotonic() - t0)
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
+
+            return StreamingResponse(
+                _gen(),
+                media_type="multipart/x-mixed-replace; boundary=frame",
+                headers={"Cache-Control": "no-store"},
+            )
+        try:
+            jpg, sim_ts = await asyncio.to_thread(
+                lab_.vision_stream_frame,
+                camera,
+                width,
+                height,
+                quality=quality,
+                channel=channel,
+            )
+            return Response(
+                content=jpg,
+                media_type="image/jpeg",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Camera": camera,
+                    "X-Sim-Time": f"{sim_ts:.4f}",
+                },
+            )
+        except Exception as exc:
+            return _err(exc)
+
+    @app.get("/api/vision/segmentation")
+    def vision_segmentation(
+        request: Request,
+        camera: str = "top_cam",
+        width: int | None = None,
+        height: int | None = None,
+        include_image: bool = True,
+    ):
+        try:
+            return _ok(
+                L(request).vision_segmentation(
+                    camera=camera,
+                    width=width,
+                    height=height,
+                    include_image=include_image,
+                )
+            )
+        except Exception as exc:
+            return _err(exc)
+
+    @app.get("/api/vision/pointcloud")
+    def vision_pointcloud(
+        request: Request,
+        camera: str = "top_cam",
+        width: int | None = None,
+        height: int | None = None,
+        stride: int = 4,
+        max_depth: float = 3.0,
+    ):
+        try:
+            return _ok(
+                L(request).vision_pointcloud(
+                    camera=camera,
+                    width=width,
+                    height=height,
+                    stride=stride,
+                    max_depth=max_depth,
+                )
+            )
         except Exception as exc:
             return _err(exc)
 
@@ -879,10 +1118,14 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                     raise LabError("state_hz 必须在 1–60 之间", code="bad_argument")
                 SETTINGS.state_hz = hz
                 lab_.engine.state_hz = hz
-            return {"low_end_mode": SETTINGS.low_end_mode,
-                    "state_hz": SETTINGS.state_hz,
-                    "vision_width": SETTINGS.default_vision_width,
-                    "vision_height": SETTINGS.default_vision_height}
+            res = {
+                "low_end_mode": SETTINGS.low_end_mode,
+                "state_hz": SETTINGS.state_hz,
+                "vision_width": SETTINGS.default_vision_width,
+                "vision_height": SETTINGS.default_vision_height,
+            }
+            hub.broadcast({"type": "settings", "v": "2.0", "data": res})
+            return res
         except Exception as exc:
             return _err(exc)
 
@@ -906,6 +1149,8 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             await send({
                 "type": "hello",
                 "v": SETTINGS.protocol_version,
+                "protocol_v2": True,
+                "scene_revision": lab_.engine.scene_revision,
                 "server": SETTINGS.server_version,
                 "robot": lab_.robot_model(),
                 "settings": {
@@ -959,6 +1204,20 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                     else:
                         await send({"type": "response", "id": msg.get("id"),
                                     "ok": True, "result": result})
+                elif mtype == "subscribe":
+                    raw_dbg = msg.get("debug")
+                    dbg_cfg = raw_dbg if isinstance(raw_dbg, dict) else {}
+                    sub = {
+                        "dynamic_bodies_only": bool(msg.get("dynamic_bodies_only", False)),
+                        "debug": {
+                            "contacts": bool(dbg_cfg.get("contacts", False)),
+                            "frames": bool(dbg_cfg.get("frames", False)),
+                            "trajectory": bool(dbg_cfg.get("trajectory", False)),
+                        },
+                    }
+                    setattr(ws, "_eai_sub", sub)
+                    lab_.engine.set_debug_contacts_enabled(hub.any_debug_contacts_subscribed())
+                    await send({"type": "subscribe_ack", "ok": True, "subscription": sub})
                 elif mtype == "hello":
                     await send({"type": "hello_ack", "v": SETTINGS.protocol_version})
                 else:
@@ -969,6 +1228,7 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             logger.warning("WebSocket 连接结束：%s: %s", type(exc).__name__, exc)
         finally:
             hub.clients.discard(ws)
+            lab_.engine.set_debug_contacts_enabled(hub.any_debug_contacts_subscribed())
 
     return app
 

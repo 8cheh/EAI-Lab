@@ -1,4 +1,4 @@
-"""机械臂控制器：把规划好的轨迹按控制周期送给 MuJoCo 执行。
+"""机械臂控制器：把规划好的轨迹按控制周期送给 MuJoCo 执行（支持任意 N-DOF）。
 
 控制器不计算物理，只负责：
 - 每个控制周期采样轨迹、写执行器目标；
@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import math
 import threading
 import time
 from dataclasses import dataclass, field
@@ -18,10 +17,10 @@ import numpy as np
 
 from ..kinematics.kinematics import Kinematics
 from ..planning.planning import PlanningError, Trajectory, plan_cartesian, plan_joint
-from ..simulation.model_builder import FINGER_CLOSED, JOINT_LIMITS_RAD, JOINT_NAMES
+from ..simulation.model_builder import FINGER_CLOSED
 from ..simulation.simulator import MAX_CTRL_STEP, Simulator
 
-GRIPPER_OPEN_M = FINGER_CLOSED * 2.0  # 0.056 m
+GRIPPER_OPEN_M = FINGER_CLOSED * 2.0  # 0.056 m（EAI-A6 默认开口，保持导出兼容）
 
 
 @dataclass
@@ -56,11 +55,19 @@ class RobotController:
         self.lock = threading.RLock()
         self.motion = MotionState()
         self._tick_count = 0
-        self.gripper_target_m = GRIPPER_OPEN_M
+        self.gripper_target_m = float(sim.profile.gripper.max_width_m or GRIPPER_OPEN_M)
         self._listeners: list[Callable[[str, dict[str, Any]], None]] = []
         self.last_error: str | None = None
         self.motion_history: list[dict[str, Any]] = []
         self._stop_flag = False
+
+    @property
+    def dof(self) -> int:
+        return self.sim.binding.dof
+
+    @property
+    def max_gripper_open_m(self) -> float:
+        return float(self.sim.profile.gripper.max_width_m)
 
     # ------------------------------------------------------------- 事件
     def add_listener(self, fn: Callable[[str, dict[str, Any]], None]) -> None:
@@ -115,11 +122,12 @@ class RobotController:
         q = self.sim.joint_positions()
         dt = 1.0 / self.control_hz
         q_next = q + vel * dt
-        # 到限位即停在该关节的限位处
         clamped = q_next.copy()
         hit_limit = False
-        for i, name in enumerate(JOINT_NAMES):
-            lo, hi = JOINT_LIMITS_RAD[name]
+        lower = self.sim.binding.arm_lower
+        upper = self.sim.binding.arm_upper
+        for i in range(self.dof):
+            lo, hi = float(lower[i]), float(upper[i])
             if clamped[i] <= lo + 1e-4 or clamped[i] >= hi - 1e-4:
                 hit_limit = True
             clamped[i] = min(max(clamped[i], lo), hi)
@@ -142,8 +150,14 @@ class RobotController:
         self._stop_flag = False
         q = self.sim.joint_positions()
         self.sim.set_joint_targets(q)  # 保持当前位置，避免松劲
-        event = {"kind": kind, "label": label, "success": success, "note": note,
-                 "q": [float(v) for v in q], "trajectory": traj}
+        event = {
+            "kind": kind,
+            "label": label,
+            "success": success,
+            "note": note,
+            "q": [float(v) for v in q],
+            "trajectory": traj,
+        }
         self.motion_history.append(event)
         if len(self.motion_history) > 200:
             self.motion_history.pop(0)
@@ -152,65 +166,116 @@ class RobotController:
     # ------------------------------------------------------------- 运动指令
     def move_j(self, q: np.ndarray, *, speed: float = 1.0, label: str | None = None) -> dict[str, Any]:
         with self.lock:
-            q_target = self.kin.clamp(np.asarray(q, dtype=np.float64).reshape(6))
+            q_target = self.kin.clamp(np.asarray(q, dtype=np.float64).reshape(self.dof))
             q_now = self.sim.joint_positions()
-            traj = plan_joint(q_now, q_target, label=label or "关节运动", speed_scale=speed)
-            self.motion = MotionState(kind="joint", label=traj.label, trajectory=traj,
-                                      start_tick=self._tick_count)
+            traj = plan_joint(
+                q_now,
+                q_target,
+                label=label or "关节运动",
+                speed_scale=speed,
+                kin=self.kin,
+            )
+            self.motion = MotionState(
+                kind="joint",
+                label=traj.label,
+                trajectory=traj,
+                start_tick=self._tick_count,
+            )
             self._stop_flag = False
-            self._emit("motion_start", {"kind": "joint", "label": traj.label,
-                                        "duration": traj.duration,
-                                        "q_from": q_now.tolist(), "q_to": q_target.tolist()})
+            self._emit("motion_start", {
+                "kind": "joint",
+                "label": traj.label,
+                "duration": traj.duration,
+                "q_from": q_now.tolist(),
+                "q_to": q_target.tolist(),
+                "tcp_path": traj.tcp_path,
+            })
             return self.state()
 
-    def move_l(self, position, *, euler=None, quat=None, speed: float = 0.1,
-               label: str | None = None) -> dict[str, Any]:
+    def move_l(
+        self,
+        position,
+        *,
+        euler=None,
+        quat=None,
+        speed: float = 0.1,
+        label: str | None = None,
+    ) -> dict[str, Any]:
         """笛卡尔直线运动到目标位姿。会先规划（逐点 IK），规划失败抛 PlanningError。"""
         with self.lock:
             q_now = self.sim.joint_positions()
             pos = np.asarray(position, dtype=np.float64).reshape(3)
             try:
                 traj = plan_cartesian(
-                    self.kin, q_now, pos, target_euler=euler, target_quat=quat,
-                    label=label or "末端直线运动", max_linear_speed=speed,
+                    self.kin,
+                    q_now,
+                    pos,
+                    target_euler=euler,
+                    target_quat=quat,
+                    label=label or "末端直线运动",
+                    max_linear_speed=speed,
                 )
             except PlanningError as exc:
                 self.last_error = str(exc)
-                self._emit("motion_error", {"label": label or "末端直线运动", "error": str(exc),
-                                            "code": exc.code, "detail": exc.detail})
+                self._emit("motion_error", {
+                    "label": label or "末端直线运动",
+                    "error": str(exc),
+                    "code": exc.code,
+                    "detail": exc.detail,
+                })
                 raise
-            self.motion = MotionState(kind="cartesian", label=traj.label, trajectory=traj,
-                                      start_tick=self._tick_count)
+            self.motion = MotionState(
+                kind="cartesian",
+                label=traj.label,
+                trajectory=traj,
+                start_tick=self._tick_count,
+            )
             self._stop_flag = False
-            self._emit("motion_start", {"kind": "cartesian", "label": traj.label,
-                                        "duration": traj.duration, "target": pos.tolist()})
+            self._emit("motion_start", {
+                "kind": "cartesian",
+                "label": traj.label,
+                "duration": traj.duration,
+                "target": pos.tolist(),
+                "tcp_path": traj.tcp_path,
+            })
             return self.state()
 
     def execute_trajectory(self, traj: Trajectory, *, label: str | None = None) -> dict[str, Any]:
-        """执行已经规划好的离散轨迹（保留规划阶段的采样与跳变检查结果）。
-
-        与 move_j/move_l 不同，这里不再重新规划，因此 UI 上「规划 → 执行」
-        两步使用同一条轨迹，避免执行阶段绕过笛卡尔逐点 IK 检查。
-        """
+        """执行已经规划好的离散轨迹（保留规划阶段的采样与跳变检查结果）。"""
         with self.lock:
             if not isinstance(traj, Trajectory):
                 raise TypeError("只能执行 Trajectory 轨迹对象")
-            self.motion = MotionState(kind=traj.kind, label=label or traj.label,
-                                      trajectory=traj, start_tick=self._tick_count)
+            self.motion = MotionState(
+                kind=traj.kind,
+                label=label or traj.label,
+                trajectory=traj,
+                start_tick=self._tick_count,
+            )
             self._stop_flag = False
-            self._emit("motion_start", {"kind": traj.kind, "label": traj.label,
-                                        "duration": traj.duration,
-                                        "waypoints": len(traj.waypoints)})
+            self._emit("motion_start", {
+                "kind": traj.kind,
+                "label": traj.label,
+                "duration": traj.duration,
+                "waypoints": len(traj.waypoints),
+                "tcp_path": traj.tcp_path,
+            })
             return self.state()
 
     def move_velocity(self, velocities, *, label: str = "关节速度控制") -> dict[str, Any]:
         with self.lock:
-            v = np.asarray(velocities, dtype=np.float64).reshape(6)
-            self.motion = MotionState(kind="velocity", label=label, velocities=v.copy(),
-                                      start_tick=self._tick_count)
+            v = np.asarray(velocities, dtype=np.float64).reshape(self.dof)
+            self.motion = MotionState(
+                kind="velocity",
+                label=label,
+                velocities=v.copy(),
+                start_tick=self._tick_count,
+            )
             self._stop_flag = False
-            self._emit("motion_start", {"kind": "velocity", "label": label,
-                                        "velocities": v.tolist()})
+            self._emit("motion_start", {
+                "kind": "velocity",
+                "label": label,
+                "velocities": v.tolist(),
+            })
             return self.state()
 
     def stop(self) -> dict[str, Any]:
@@ -231,40 +296,39 @@ class RobotController:
     # ------------------------------------------------------------- 夹爪
     def gripper(self, opening_m: float) -> dict[str, Any]:
         with self.lock:
-            self.gripper_target_m = float(min(max(opening_m, 0.0), GRIPPER_OPEN_M))
+            max_w = self.max_gripper_open_m
+            self.gripper_target_m = float(min(max(opening_m, 0.0), max_w)) if max_w > 0 else 0.0
             self.sim.set_gripper_opening(self.gripper_target_m)
             self._emit("gripper", {"opening_m": self.gripper_target_m})
             return {"opening_m": self.gripper_target_m}
 
     def gripper_open(self) -> dict[str, Any]:
-        return self.gripper(GRIPPER_OPEN_M)
+        return self.gripper(self.max_gripper_open_m)
 
     def gripper_close(self) -> dict[str, Any]:
         return self.gripper(0.0)
 
     def apply_direct(self, q: np.ndarray, gripper_opening: float) -> None:
-        """直接把关节目标与夹爪目标写入执行器（策略推理/闭环控制用）。
-
-        不经过轨迹规划，调用方负责保证 q 连续；这里再限制单周期目标变化量，
-        避免策略输出的阶跃冲击腕部小惯量关节。
-        """
+        """直接把关节目标与夹爪目标写入执行器（策略推理/闭环控制用）。"""
         with self.lock:
-            q = np.asarray(q, dtype=np.float64).reshape(6)
+            q_arr = np.asarray(q, dtype=np.float64).reshape(self.dof)
             prev = self.sim.current_targets()
-            limited = prev + np.clip(q - prev, -MAX_CTRL_STEP, MAX_CTRL_STEP)
+            limited = prev + np.clip(q_arr - prev, -MAX_CTRL_STEP, MAX_CTRL_STEP)
             self.sim.set_joint_targets(limited)
-            self.gripper_target_m = float(np.clip(gripper_opening, 0.0, GRIPPER_OPEN_M))
+            max_w = self.max_gripper_open_m
+            self.gripper_target_m = float(np.clip(gripper_opening, 0.0, max_w)) if max_w > 0 else 0.0
             self.sim.set_gripper_opening(self.gripper_target_m)
 
     # ------------------------------------------------------------- 便捷动作
     def home(self, *, speed: float = 1.0) -> dict[str, Any]:
-        from ..simulation.simulator import HOME_QPOS
-        return self.move_j(HOME_QPOS, speed=speed, label="回到初始位姿")
+        q_home = self.sim.profile.default_home_qpos()
+        return self.move_j(q_home, speed=speed, label="回到初始位姿")
 
     def jog_joint(self, index: int, delta_rad: float) -> dict[str, Any]:
         q = self.sim.joint_positions()
         q[index] += float(delta_rad)
-        return self.move_j(q, speed=0.6, label=f"{JOINT_NAMES[index]} 点动")
+        jname = self.sim.profile.arm_joints[index]
+        return self.move_j(q, speed=0.6, label=f"{jname} 点动")
 
     def wait_motion(self, timeout: float = 30.0, poll: float = 0.02) -> bool:
         """阻塞等待当前运动结束（供用户脚本/节点流程使用）。"""

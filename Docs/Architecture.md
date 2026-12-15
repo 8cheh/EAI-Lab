@@ -65,23 +65,28 @@
 | `app\api\server.py` | FastAPI 应用与全部 REST/WS | `create_app(lab)`；启动时挂 5 组监听器（状态→`state`、日志→`log`、勋章→`medal`、节点→`flow`、IDE 输出→`ide_output`）；CORS 只允许本机来源白名单（`SETTINGS.cors_origins` + `localhost`/`127.0.0.1` 任意端口；服务只监听回环）；`LabError` 统一异常处理器；`_dispatch()` 实现 WebSocket 上的等价命令；`_ok/_err` 负责响应包装 |
 | `app\api\script_runner.py` | 用户脚本执行 | `subprocess.Popen([sys.executable, "-u", 脚本])`；`cwd=后端根`、`PYTHONPATH` 注入、`EAI_SERVER` 注入；stdout/stderr 各一个读线程逐行回传；超时 `terminate()` → 1.5 s 后 `kill()`；状态机 `idle/running/done/stopped/timeout/failed` |
 
-### 2.3 仿真域（MuJoCo 唯一物理权威）
+### 2.3 仿真域（MuJoCo 4.0.1 唯一物理权威）
 
 | 文件 | 职责 | 关键点 |
 | --- | --- | --- |
-| `app\simulation\model_builder.py` | 生成 MJCF 字符串与机器人元数据 | 自建六轴臂：关节限制 J1 ±170°、J2 −160°…85°、J3 ±150°、J4 ±180°、J5 ±120°、J6 ±180°；速度限制 2.0/2.0/2.2/3.0/3.0/3.2 rad/s；尺寸链 0.130+0.145+0.360+0.280+0.060+0.055+0.055 → 最大臂展 **1.085 m**；TCP site 在 `link6 + 55 mm`；两指平行夹爪（单指行程 28 mm，最大开口 56 mm）；`top_cam` 位于实验台上方 (0.34, 0, 1.05)、`wrist_cam` 装在 `link6`；`<option timestep="0.002" integrator="implicitfast">`、阴影贴图 1024。**不含第三方商业机器人模型** |
-| `app\simulation\scene.py` | 场景/物体/目标区数据类与预设 | 7 种颜色（red/green/blue/yellow/orange/purple/gray）、4 种形状（cube/sphere/cylinder/stack_cube）；预设 basic / pick_place / stacking / vision / random_*；实验台顶面 z=0、地面 z=−0.74 |
-| `app\simulation\simulator.py` | MuJoCo 封装（线程安全） | `threading.RLock` 保护；`decimation = round((1/100)/0.002) = 5`；`step_once()` 每次推进 5 个物理步；`snapshot()` 输出关节（位置/速度/目标/限位）、夹爪、TCP、物体、全部刚体、碰撞摘要、抓取状态；`contacts()` 用 `mj_contactForce` 取真实接触力；`collision_summary()` 排除「手指-物体」的正常抓取接触；`grasp_state()` 仅凭 `fl_geo/fr_geo` 与 `obj_*` 的接触判定；`display_model()` 导出前端渲染用的几何清单 |
-| `app\simulation\engine.py` | 100 Hz 仿真线程与广播 | 线程名 `mujoco-sim`（daemon）；每周期 `controller.tick()` + `sim.step_once()`；`publish_every = round(100/30) = 3` → 每 3 个控制周期发一次快照（约 33 Hz，配置目标 30 Hz）；落后超过 5 个周期就重置节拍，避免追帧雪崩；`step_manual()` 供暂停时单步；事件环形缓冲 500 条 |
-| `app\simulation\renderer.py` | RGB-D 离屏渲染 | `mujoco.Renderer(model, height, width)`，按 (相机, 宽, 高) 缓存实例；先渲染 RGB，再 `enable_depth_rendering()` 渲染深度（米），最后关闭；内参由 `fovy` 与图像宽高推导：`fy = (h/2)/tan(fovy/2)`、`fx = fy`、`cx/cy = 中心` |
+| `app\simulation\math3d.py` | 统一 SE(3)/SO(3) 数学核 | 唯一四元数 `(w,x,y,z)`、内旋 `XYZ` 欧拉角、旋转矩阵、`rotvec` 与 `SLERP` 实现，消除跨模块数学实现漂移 |
+| `app\simulation\robot_profile.py` | `RobotProfile` 与 `RobotBinding` | 支持任意 N-DOF 机械臂、3 种夹爪策略（`parallel_two_finger`/`tendon_single`/`none`）、8 类语义角色（`robot_base`/`robot_arm`/`robot_gripper`/`table`/`floor`/`object`/`zone`/`decor`）与静态刚体表 |
+| `app\simulation\assets_loader.py` | 外部 MJCF / URDF 加载器 | 扫描 `SimulationModels\robots\<name>\`，自动读取 `profile.json` 或推断关节/执行器/TCP site，利用 `MjSpec.from_file()` + `attach()` 装配到工作台 |
+| `app\simulation\backend.py` | `PhysicsBackend` 抽象基类 | 预留 MJX / 多臂后端扩展契约 |
+| `app\simulation\model_builder.py` | `MjSpec` 组合式场景编译器 | 底层基于 MuJoCo 4.0.1 `mujoco.MjSpec` 装配（保留 `build_mjcf(scene)` 兼容）；落实 `model.opt.timestep = physics_dt`；腕部小惯量轴按临界阻尼标定（`armature=0.08, damping=[1.4,0,0], kp=360, kv=18`）；补齐 PBR 材质与两指对称等式约束 `eq_gripper_symmetry` |
+| `app\simulation\scene.py` | 场景/物体/目标区数据类与预设 | 7 种颜色、4 种形状；预设 basic / pick_place / stacking / vision / random_*；实验台顶面 z=0、地面 z=−0.74 |
+| `app\simulation\simulator.py` | `MuJoCoSimulator`（线程安全） | 继承 `PhysicsBackend`；支持 `set_object_pose()` / `update_zone()` **零重编译热更新**；单次 `mj_contactForce` 遍历同时产出语义 `collision`/`grasp`/`debug.contacts`；支持 `dynamic_bodies_only` 与可选 `ctrl_filter` |
+| `app\simulation\display_exporter.py` | DisplayModel v2 导出器与 `AssetRegistry` | 导出 `schema_version=2`、`scene_revision`、视觉/碰撞分层（`is_visual`/`is_collision`/`group`）、原生 PBR 材质、全部 `cameras`/`lights`、PNG 纹理及 `EAIM` v1 紧凑二进制 Mesh（SHA-256 哈希缓存） |
+| `app\simulation\engine.py` | 100 Hz 仿真线程 + 锁解耦离屏渲染线程 | 物理线程 `mujoco-sim` 与渲染线程 `mujoco-render` 解耦：渲染线程持有独立私有 `_render_data`，极短 `sim.lock`（<0.05 ms）状态拷贝后在锁外执行 `mj_forward` 与 OpenGL 渲染；维护单调 `scene_revision` 并广播 `scene_model` 与 `debug` 事件；重建模型时平滑投递 `rebuild` 指令不杀线程 |
+| `app\simulation\renderer.py` | RGB-D / 分割 / 点云离屏渲染 | 按 `(width, height)` 复用单个 `mujoco.Renderer` FBO（3 相机同分辨率零重复分配）；动态遍历 `range(model.ncam)`；优先读原生 `cam_intrinsic`/`cam_sensorsize` 回退 `cam_fovy`；新增 `render_segmentation()` 与向量化 `depth_to_pointcloud()` |
 
 ### 2.4 运动学与规划
 
 | 文件 | 职责 | 关键点 |
 | --- | --- | --- |
-| `app\kinematics\kinematics.py` | FK / IK / 最近解 | FK 读 `data.site_xpos/site_xmat`（看 MuJoCo 结果）；IK 为阻尼最小二乘（默认 `max_iters=220`、`pos_tol=1e-3 m`、`rot_tol=0.02 rad`、`damping=0.06`、姿态权重 0.35、单步上限 0.30 rad），带 6 次回溯线搜索与自适应阻尼；6 个预置种子 + 当前位形，取误差最小且收敛者；失败按「超出工作空间（>1.02×臂展）/ 接近奇异（最小奇异值 <1e-3）/ 未收敛」给出中文原因；`ik_closest()` 在全部种子里选「按关节行程归一化后离上一点最近」的收敛解，用于笛卡尔逐点求解防分支跳变；IK 在私有 `MjData` 上计算，不干扰实时仿真 |
-| `app\planning\planning.py` | 轨迹生成 | 关节：五次多项式 `10s³−15s⁴+6s⁵`，时长由各关节速度/加速度限制反推（峰值速度 1.875·|Δq|/T、峰值加速度 5.7735·|Δq|/T²），最短 0.3 s，默认 160 个路点；笛卡尔：位置线性插值 + 四元数 slerp + 逐点 `ik_closest`（默认 `step_m=0.006`），任一点 IK 失败 → `cartesian_ik_failed`（带失败位置）；相邻点关节跳变 >0.45 rad → `joint_discontinuity` 拒绝整条轨迹 |
-| `app\robot\controller.py` | 轨迹执行与夹爪 | 每控制周期按 `t=(tick−start_tick)/100` 采样轨迹写执行器目标；状态机 `idle/joint/cartesian/velocity/gripping`；`stop()` 立刻保持当前位置；速度模式每周期积分并夹紧到限位（到限位自动结束）；`apply_direct(q, gripper)` 供策略推理绕过规划直接写目标；监听器把 `motion_start/motion_done/motion_error/gripper` 抛给上层 |
+| `app\kinematics\kinematics.py` | 通用 N-DOF FK / IK / 碰撞检测 | 基于 `RobotProfile` 支持任意 N-DOF（含 7-DOF 冗余臂零空间次级任务投影）；私有 `MjData` 求解 FK/IK 与 `is_state_colliding(q)`；阻尼最小二乘 + 6 次回溯线搜索 + 多种子 + `ik_closest()` |
+| `app\planning\planning.py` | N-DOF 轨迹生成与 3D 预览导出 | 关节五次多项式与笛卡尔逐点 `ik_closest` 均从 `RobotProfile` 读速度/加速度上限；摘要附带降采样 `tcp_path`（≤64 点）供 Godot 3D 视口渲染轨迹预览线 |
+| `app\robot\controller.py` | 轨迹执行与夹爪 | 每控制周期按 `t=(tick−start_tick)/100` 采样轨迹写执行器目标；从 `RobotProfile` 读取自由度与最大开口；`apply_direct(q, gripper)` 供策略推理直接写目标 |
 
 ### 2.5 视觉域
 
@@ -118,20 +123,30 @@
 | --- | --- | --- |
 | `app\lab.py` | 业务门面（880+ 行） | 组合 `SimulationEngine / Kinematics / RGBDRenderer / DemonstrationRecorder / BCTrainer / PolicyRunner / ReplayStore / FlowEngine / MedalService / Database`；提供 `controller` 只读别名（默认返回 `engine.controller`，可被测试替换，节点流程的停止/错误路径用它）；维护 `stats` 计数器（fk_calls、ik_calls、ik_success、trajectories、grasps、places、stacks、detections、depth_locations、vision_grasps、demos、trains、model_loads、inferences、benchmarks）——课程与勋章都以它为依据；`vision_pick()` 是抓取主流程；`model_infer()` 暂停主循环后手动步进物理，做到「策略推理 = 真实步进」 |
 
-### 2.9 客户端（Godot）
+### 2.9 客户端（Godot 4.7.2 模块化渲染引擎）
 
 | 文件 | 职责 | 关键点 |
 | --- | --- | --- |
-| `GodotClient\project.godot` | 项目配置 | `config/features=("4.7","Forward+（Vulkan）")`；视口 1600×900、`stretch/mode="canvas_items"`、`aspect="expand"`（可缩放）；`msaa_3d` 由运行时按 low_end_mode 切换（高配 4×）；2D/3D 物理对客户端无意义（3D gravity 0） |
-| `main.tscn` / `main.gd` | 主界面 | 根 `Control` + `HSplitContainer`（split_offset 880）；左侧工具条（第三人称/俯视/自由/腕部）+ `SubViewportContainer` + `SubViewport`（高配 MSAA 4×；`low_end_mode` 时关闭）；右侧 `TabContainer` 注册 11 个标签页；底部状态栏（连接、仿真时间/运动进度/碰撞、FPS、后端内存与线程、快捷键提示）；`_unhandled_key_input` 处理快捷键；标签页脚本缺失时显示占位提示而不是崩溃 |
-| `lab_view.gd` | 3D 显示 | Forward+ 环境（SSAO/Glow/SSR/PCSS 软阴影/轻雾）+ 程序化实验室布景（墙板/窗/灯带/安全垫/机柜/信息屏）+ 桌面金属包边与桌腿（客户端纯显示）+ 底座 LED 状态环 + 末端轨迹点 + 物体标签；`MJ_BASIS` 把 MuJoCo 的 Z-up 旋转到 Godot 的 Y-up；按 `display.bodies[].geoms` 建 box/sphere/cylinder/capsule/plane 网格；每帧 `apply_state` 只写 `bodies[].pos/quat` 与 TCP 绿点；目标区画半透明圆盘；`link6` 上挂腕部相机（位置与 MuJoCo 中一致）；环绕/俯视/自由/腕部四种相机；右键拖动旋转、滚轮缩放 |
-| `autoload\api.gd` | 网络层 | `WebSocketPeer` 连 `/ws`，`inbound_buffer_size=4 MB`，断线每 2 s 重连；`HTTPRequest` 每次请求新建节点（超时 60 s）；信号 `connection_changed / state_received / log_received / medal_received / flow_event_received / ide_output_received / hello_received`；`cmd()` 走 WS 并等待 `response` |
-| `autoload\app_state.gd` | 共享状态 | 缓存最新 `state`、模型元数据、日志、回放帧；供各标签页只读访问 |
-| `tabs\*.gd`（11 个） | 各功能页 | `control_tab`、`kinematics_tab`、`planning_tab`、`vision_tab`、`ide_tab`、`nodes_tab`、`demo_tab`、`train_tab`、`replay_tab`、`data_tab`、`medals_tab`；都只通过 `Api` 发请求，不自行计算 |
-| `ui\\ui_kit.gd` | 控件工厂与全局 Theme | 深色工程主题（卡片/分节标题/主次按钮/输入框/页签/滑杆/图表）+ 统一配色、`SystemFont` 字体链（Microsoft YaHei / 微软雅黑 / Noto Sans CJK SC / Source Han Sans SC / PingFang SC / Segoe UI）；提供 section/panel/button/spin/line_edit/scroll |
+| `GodotClient\project.godot` | 项目配置 | `config/features=("4.7","Forward Plus")`；默认均衡画质（MSAA 2x、关 FXAA、2048 软阴影）；2D/3D 物理对客户端无意义（3D gravity 0） |
+| `main.tscn` / `main.gd` | 主界面 | 左侧 3D 视口工具条（环绕/俯视/自由/腕部 + 物体标签 + 4 档统一画质 + 视图调试菜单 + 机器人热切换器 + 演示）+ 右侧 11 标签页；基于 `scene_revision` 与 WS `scene_model` 精准同步场景；支持 `F` 聚焦与 `0` 复位视角 |
+| `lab_view.gd` | 3D 显示门面（<250 行） | 轻量对外兼容门面，协调 `GodotClient\render\` 全部 9 个渲染子系统，严守客户端零物理计算红线 |
+| `render\coordinate_bridge.gd` | 严密坐标变换核 | 统一 MuJoCo (Z-up) ↔ Godot (Y-up) 点/矢量/四元数共轭/几何局部变换（含 `plane` / `ellipsoid` / `mesh`）与 MuJoCo 相机局部变换 |
+| `render\asset_cache.gd` | 资产与 PBR 材质池 | 按内容哈希缓存 `EAIM` v1 二进制网格（CCW→CW + Y-up 预变换）与 PNG 纹理；异步拉取时提供 AABB 占位盒；完整遵循 `geom.pbr` |
+| `render\scene_graph_renderer.gd` | 场景图渲染器 | 构建 7 种几何与视觉/碰撞分层（支持碰撞线框切换）；按需启用接触阴影；维护 TCP 彗尾、3D 标签与拾取用本地 AABB |
+| `render\state_interpolator.gd` | 时间戳状态插值器 | 容量 8 帧的 `sim_time` 环形缓冲 + 60/120 FPS Lerp/Slerp，消除 15/30 Hz 阶梯抖动；`reset`/revision 变化/回放立即 Snap 零拖影 |
+| `render\render_pipeline_manager.gd` | 统一 4 档画质管线 | 极速(0)/均衡(1)/真实(2)/影视(3) 四档统一管理缩放/AA/阴影/SSAO/SDFGI/SSR/接触阴影；自动适配 Forward+ 与 Compatibility 并联动 `low_end_mode` |
+| `render\camera_rig.gd` | 专业仿真相机系统 | 脏标记+指数阻尼 Orbit / 中键或 Shift+右键 Pan / 聚焦(F) / 复位(0)；动态挂载全部 `display.cameras` |
+| `render\physics_debug_overlay.gd` | 物理调试覆盖层 | 接触力矢量箭头（按需 WS 订阅）、碰撞红光脉冲（`material_overlay`）、世界/TCP 三轴 Gizmo、规划轨迹 3D 预览、RL 目标球 |
+| `render\viewport_interaction.gd` | 3D 视口直接交互 | 纯客户端射线-AABB 点击拾取（与 `scene_editor.gd` 双向同步）+ `Alt+左键` 桌面拖拽并调用 `/api/scene/object` 热更新 |
+| `render\environment_builder.gd` | 3 种环境风格与布景 | `studio`（深色实验室）/ `white_cyc`（科研白棚）/ `minimal`（极简视口）一键切换，含 HDRI、灯光、桌架、底座状态环与 CC0 道具 |
+| `ui\pip_vision_overlay.gd` | PiP MuJoCo 画中画 | 3D 视口右上角可开关小窗，轮询 `/api/vision/stream` 实时预览 MuJoCo 真实 RGB / 深度成像 |
+| `autoload\api.gd` | 网络层 | `WebSocketPeer` 连 `/ws`（v1 兼容 + v2 扩展：`scene_model`/`debug`/`settings`/`subscribe`），自动协商 `dynamic_bodies_only` |
+| `autoload\app_state.gd` | 共享状态 | 缓存最新 `state`、`model`、`scene_revision`、`settings`、`debug_markers`、`selected_object_id` 与回放帧 |
+| `tabs\*.gd`（11 个） | 各功能页 | `planning_tab` 规划后直接下发 `tcp_path` 到 3D 轨迹预览；`control_tab` 与 `scene_editor` 支持双向物体选中同步与 N-DOF |
+| `ui\ui_kit.gd` | 控件工厂与全局 Theme | 深色工程主题（卡片/分节标题/主次按钮/输入框/页签/滑杆/图表）+ 统一配色、`SystemFont` 字体链 |
 | `ui\api_util.gd` | 响应解析 | 兼容「裸 JSON」与 `{ok, result}` 两种返回，统一错误文本 |
 | `ui\chart.gd` | 曲线图 | 训练 loss 曲线（支持对数纵轴） |
-| `ui\node_canvas.gd` | 节点画布 | 自绘节点框/端口/贝塞尔连线；左键拖动、单击选中、双击开参数面板、输出端口拖到另一节点建立连线、Delete 删除选中节点及其连线、中键平移 |
+| `ui\node_canvas.gd` | 节点画布 | 自绘节点框/端口/贝塞尔连线；左键拖动、单击选中、双击开参数面板、连线与中键平移 |
 
 ---
 
@@ -301,7 +316,7 @@ mujoco-sim（daemon 线程，100 Hz）
 - `Database._lock`（`RLock`）：单连接串行化，`check_same_thread=False`。
 - `FlowEngine` / `BCTrainer` / `DemonstrationRecorder` 各自持有 `RLock` 保护自身状态。
 - IK/FK 使用独立的 `MjData`（`Kinematics.data`），不进实时仿真锁路径。
-- 视觉渲染使用 `RGBDRenderer.lock`，并按 (相机, 宽, 高) 缓存 `mujoco.Renderer`。
+- 视觉渲染由独立线程 `mujoco-render` 执行：仅在极短 `Simulator.lock`（<0.05 ms）内把状态拷贝至私有 `_render_data`，随后在锁外执行 `mj_forward` 与 OpenGL 渲染，不阻塞 100 Hz 物理步进；`RGBDRenderer` 按 `(width, height)` 复用单个 FBO。
 
 已知的时序特性（不是缺陷，但影响使用）：
 
@@ -348,13 +363,13 @@ mujoco-sim（daemon 线程，100 Hz）
 2. **未生成独立 exe**：导出模板（约 1.2 GB）未能下载；仓库也没有 `export_presets.cfg`，导出前需先建 `Windows Desktop` 预设。该流程未在本机验证。
 3. **灰色物体检测**：`gray` 没有饱和色相，颜色通道继续按背景排除；另有 `_detect_uncolored` 用真实深度凸起分割（桌面上方 2.5~6.8 cm、工作区 ROI），排除已识别彩色物体与机械臂自身（当前 TCP、固定底座）后，把剩下的连通域按形状分类为 cube/sphere/cylinder，颜色记为 `gray`。
 4. **视觉坐标是可见表面点**：`pos_world` 为像素质心 + 深度的反投影点，不是几何中心；`top_cam` 水平偏差中位约 4.5 mm、`wrist_cam` 约 6.45 mm。
-5. **强化学习（PPO）已实现**：`reach` 可用；`push` 任务仍偏难（奖励已加靠近塑形，成功率仍依赖训练预算）。
+5. **强化学习（PPO）已内置**：支持 `reach` 与 `push` 任务（`push` 回合重置已走零重编译热更新，奖励已加靠近塑形，成功率仍依赖训练预算），实时推理 `rl_play` 可同步向 3D 视口推送发光目标球标记。
 6. **无自动示教数据增强**：没有时间缩放、镜像、加噪等增强。
-7. **无多机器人 / 多相机同步采集**：单机器人、两相机、单帧渲染。
+7. **支持单机多模型热切换与动态相机**：通过 `SimulationModels/robots/` 支持任意 N-DOF 外部 MJCF/URDF 网格机械臂在线热切换（内置 6-DOF `eai_a6` 与 7-DOF 网格样本 `eai_a7_mesh`），支持动态相机发现与 RGB-D/实例分割/点云/低延迟 JPEG 流。
 8. **脚本执行不是安全沙箱**：IDE 脚本以当前用户权限运行，可访问文件与网络；仅做到超时终止与输出回显。
 9. **仅在 Windows 上测试**：未在 Linux/macOS 验证。
 10. **Benchmark 数值依赖硬件与运行时状态**：不对成功率/耗时作承诺；`benchmarks` 表里既能查到成功也能查到失败记录。
-11. **低配置模式已联动核心参数**：`low_end_mode` 默认 true，启动时即把状态推送设为 15 Hz、视觉默认分辨率设为 240×180；`POST /api/settings` 切换时同步生效状态频率与分辨率。训练仍固定 2 线程，客户端 MSAA 关闭、阴影贴图 1024 未随该开关变化。
+11. **低配置模式全栈联动**：`low_end_mode` 切换通过 WS `settings` 实时同步到后端状态频率（15↔30 Hz）、视觉分辨率（240×180↔320×240）、训练线程数与 Godot 渲染管线预设（极速 0 ↔ 均衡 1），同时支持在 3D 工具条手动覆盖 0/1/2/3 四档画质。
 12. **课程界面**：16 课与接口已实现；客户端在「实验数据」页提供课程子页（非独立顶栏标签）。
 13. **客户端标签页脚本缺失时的降级**：`main.gd` 的 `_build_tabs()` 在 `res://tabs/xxx.gd` 不存在时插入占位文本（并提示“该模块界面脚本尚未生成，后端功能可通过 REST/WebSocket 使用”），不会崩溃——这是容错，不代表该页可用。
 14. **客户端图标 / 导出预设**：仓库已包含 `GodotClient/icon.svg` 与 `export_presets.cfg`（导出仍依赖本机 Godot 导出模板）。

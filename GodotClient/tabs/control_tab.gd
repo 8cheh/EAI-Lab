@@ -41,6 +41,9 @@ func _process(delta: float) -> void:
 	var q: Array = []
 	for j in min(6, joint_spins.size()):
 		q.append(deg_to_rad(joint_spins[j].value))
+	var cur_js: Array = AppState.joints()
+	while q.size() < cur_js.size():
+		q.append(float((cur_js[q.size()] as Dictionary).get("pos", 0.0)))
 	Api.cmd("robot.move_j", {"q": q, "speed": 2.5})
 
 func _queue_live(index: int) -> void:
@@ -326,6 +329,9 @@ func _apply_all() -> void:
 	var q: Array = []
 	for i in 6:
 		q.append(deg_to_rad(joint_spins[i].value))
+	var cur_js: Array = AppState.joints()
+	while q.size() < cur_js.size():
+		q.append(float((cur_js[q.size()] as Dictionary).get("pos", 0.0)))
 	var r: Dictionary = await Api.post_json("/api/robot/joints", {"q": q, "speed": 0.8})
 	_applying = false
 	_show_result(r)
