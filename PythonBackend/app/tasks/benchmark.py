@@ -8,6 +8,7 @@ from typing import Any, Callable
 import numpy as np
 
 from ..lab import LabError, Laboratory
+from .multi_place import choose_slot, clear_column
 
 TASKS: dict[str, dict[str, Any]] = {
     "single_grasp": {
@@ -50,8 +51,15 @@ def _settle(lab: Laboratory, steps: int = 60) -> None:
         sim.step_once()
 
 
-def _park(lab: Laboratory) -> None:
+def _park(lab: Laboratory, *, lift_first: bool = False) -> None:
     """把机械臂移到不遮挡俯视相机的停放姿态，再重新识别目标。"""
+    if lift_first:
+        # vision 初始位姿贴近黄球，直接关节回零会让夹指横扫球体。
+        x, y, z = lab.engine.sim.snapshot()["tcp"]["pos"]
+        if z < 0.15:
+            lab.move_l([x, y, 0.15], speed=0.08, label="Benchmark：垂直抬离桌面")
+            if not lab.engine.controller.wait_motion(timeout=10):
+                raise LabError("停放前抬升超时", code="motion_timeout")
     lab.move_j([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], speed=1.2, label="Benchmark：移到停放位姿")
     lab.engine.controller.wait_motion(timeout=20)
     time.sleep(0.2)
@@ -142,24 +150,89 @@ def _align_held_object(lab: Laboratory, target_xy: np.ndarray, object_id: str,
 
 
 def _place_at(lab: Laboratory, target_xy: np.ndarray, *, hold_offset_z: float = 0.018,
-              half_h: float = 0.02, object_id: str | None = None) -> None:
+              half_h: float = 0.02, object_id: str | None = None,
+              layout: list[np.ndarray] | None = None, target: dict[str, Any] | None = None,
+              radius: float | None = None) -> None:
+    if layout is None:
+        return _release_at(lab, target_xy, hold_offset_z=hold_offset_z,
+                           half_h=half_h, object_id=object_id)
+
+    assert target is not None and radius is not None
+    sim = lab.engine.sim
+    opening = sim.profile.gripper.max_width_m
+    objects = _scene_objects(lab)
+    held = next((o for o in objects if o["id"] == object_id), None)
+    if held is None:
+        raise LabError("放置物体已消失", code="missing")
+    xy, points = choose_slot(target_xy, radius, held, objects, opening, layout)
+    if xy is None:
+        raise LabError("目标区无安全落点", code="no_clear_slot")
+    layout[:] = points
+    target["planned_xy"] = xy.tolist()
+
+    def check_path():
+        # 下降和撤离均沿同一竖直通道，分别在运动前复核最新占用。
+        if not clear_column(xy, held, _scene_objects(lab), opening):
+            raise LabError("放置通道被占用", code="blocked_column")
+
+    # 仅记录意外接触，不把手指正常夹持和物体触桌记作碰撞。
+    seen = set()
+
+    def observe(_step):
+        for c in sim.contacts():
+            pair = (c["geom1"], c["geom2"])
+            roles = {c["role1"], c["role2"]}
+            if roles == {"object", "table"} or pair in seen:
+                continue
+            if "object" not in roles and "table" not in roles:
+                continue
+            if "obj_" + object_id in pair and any(g in sim.profile.finger_geoms for g in pair):
+                continue
+            seen.add(pair)
+            target["collisions"].append({"pair": list(pair), "force_n": c["force"]})
+
+    lab.engine.add_tick_listener(observe)
+    try:
+        _release_at(lab, xy, hold_offset_z=hold_offset_z, half_h=half_h,
+                    object_id=object_id, ball=held["kind"] == "sphere", check_path=check_path)
+    finally:
+        lab.engine.remove_tick_listener(observe)
+
+
+def _release_at(lab: Laboratory, target_xy: np.ndarray, *, hold_offset_z: float = 0.018,
+                half_h: float = 0.02, object_id: str | None = None,
+                ball: bool = False, check_path: Callable[[], None] | None = None) -> None:
     # 依据"夹持时 TCP 与物体中心的固定偏移"计算释放高度，避免把物体压进桌面
     release_h = float(half_h + 0.004 + hold_offset_z)
+    if check_path is not None:
+        # A6 指尖在 TCP 下 37 mm；低位跟踪和撤离起步下沉约 4 mm。
+        # 蓝球在低位实测夹持偏移约 21 mm，补偿下沉后让球刚好触桌。
+        release_h = max(release_h, half_h + 0.025 if ball else 0.044)
     tcp = np.array(lab.engine.sim.snapshot()["tcp"]["pos"])
     above_z = float(max(tcp[2], release_h + 0.10))
     _goto_above(lab, target_xy, above_z, "Benchmark：移动到目标上方")
     if object_id is not None:
         _align_held_object(lab, target_xy, object_id)
+    if check_path is not None:
+        check_path()
     lab.move_l([float(target_xy[0]), float(target_xy[1]), float(release_h)],
-               speed=0.03, label="Benchmark：下降到释放高度")
+               speed=0.02 if ball else 0.03, label="Benchmark：下降到释放高度")
     lab.engine.controller.wait_motion(timeout=25)
-    time.sleep(0.3)
+    time.sleep(0.55 if ball else 0.3)
     # 分阶段释放：先张到"物体宽度 + 8 mm"（避免反而把物体夹紧），停一下再全开
     gap = min(0.056, float(2 * half_h) + 0.008)
+    if ball:
+        # 指面物理间距约为指令开度 + 2 mm。在接触终点附近缓慢卸力，
+        # 避免夹持弹性突然释放引入水平滚动。
+        for extra in (-0.006, -0.003, -0.002, 0.002):
+            lab.gripper(2 * half_h + extra)
+            time.sleep(0.15)
     lab.gripper(gap)
     time.sleep(0.35)
     lab.gripper_open()
     time.sleep(0.9)
+    if check_path is not None:
+        check_path()
     lab.move_l([float(target_xy[0]), float(target_xy[1]), float(release_h + 0.14)],
                speed=0.08, label="Benchmark：抬升")
     lab.engine.controller.wait_motion(timeout=25)
@@ -187,6 +260,111 @@ def _place_on_stack(lab: Laboratory, target_xy: np.ndarray, res: dict[str, Any],
     lab.move_l([float(target_xy[0]), float(target_xy[1]), float(release_z + 0.12)],
                speed=0.08, label="堆叠：抬升")
     lab.engine.controller.wait_motion(timeout=30)
+
+
+def _settled_objects(
+    lab: Laboratory, ids: set[str],
+) -> tuple[dict[str, list[float]], dict[str, str]]:
+    """连续 5 次采样位置变化不超过 1 mm，最多等待 200 个控制周期。"""
+    history = {oid: [] for oid in ids}
+    for sample in range(41):
+        snap = lab.engine.sim.snapshot()
+        objects = {o["id"]: o["pos"] for o in snap["objects"]}
+        held = set(snap["grasp"]["object_ids"])
+        failures = {}
+        for oid, samples in history.items():
+            if oid not in objects or oid in held:
+                samples.clear()
+                failures[oid] = "missing" if oid not in objects else "not_released"
+                continue
+            samples.append(tuple(objects[oid]))
+            if len(samples) > 5:
+                samples.pop(0)
+            if len(samples) < 5 or any(math.dist(samples[0], p) > 0.001 for p in samples):
+                failures[oid] = "unstable"
+        if not failures or sample == 40:
+            return objects, failures
+        _settle(lab, 5)
+
+
+def _multi_grasp(lab: Laboratory, metrics: dict[str, Any]) -> list[str]:
+    zones = lab.get_scene().get("zones")
+    if not zones:
+        metrics.update(targets=[], reason="场景中没有目标区域")
+        return []
+    zone = zones[0]
+    center = np.array(zone["pos"][:2], dtype=float)
+    radius = float(zone["radius"])
+    targets = []
+    metrics.update(targets=targets, zone=zone["pos"], radius_m=radius)
+    attempted: set[str] = set()
+    heights: dict[str, float] = {}
+    layout: list[np.ndarray] = []
+
+    def evaluate() -> list[str]:
+        positions, failures = _settled_objects(lab, set(heights))
+        placed = []
+        for target in targets:
+            oid = target["id"]
+            pos = positions.get(oid)
+            distance = math.dist(pos[:2], center) if pos is not None else None
+            target["distance_m"] = distance
+            target["final_pos"] = pos
+            if pos is not None and target["planned_xy"] is not None:
+                target["placement_error_m"] = math.dist(pos[:2], target["planned_xy"])
+            if oid not in heights:
+                continue
+            reason = failures.get(oid)
+            if reason is None:
+                # 场景桌面为 z=0，允许接触求解产生少量高度误差。
+                if not math.isclose(pos[2], heights[oid], abs_tol=0.003):
+                    reason = "off_table"
+                elif not math.isfinite(distance) or distance > radius:
+                    reason = "outside_zone"
+                else:
+                    placed.append(target["name"])
+            target["reason"] = reason
+        return placed
+
+    for _attempt in range(6):
+        obj = next((o for o in _scene_objects(lab)
+                    if o["id"] not in attempted and math.dist(o["pos"][:2], center) > 0.08), None)
+        if obj is None:
+            break
+        oid = obj["id"]
+        attempted.add(oid)
+        target = dict(id=oid, name=obj["name"], lifted_ids=[], reason=None,
+                      planned_xy=None, placement_error_m=None, collisions=[])
+        targets.append(target)
+        kind = "cube" if obj["kind"] == "stack_cube" else obj["kind"]
+        try:
+            _park(lab, lift_first=_attempt == 0)
+            res = _pick_and_lift(lab, obj["color"], kind, lift=0.06,
+                                 hint_xy=(obj["pos"][0], obj["pos"][1]))
+            target["lifted_ids"] = res["lifted"]
+            if not res["lifted"]:
+                target["reason"] = "not_lifted"
+                metrics.setdefault("errors", []).append(f"{obj['name']} 未被夹起")
+                continue
+            _place_at(lab, center, hold_offset_z=res["hold_offset_z"],
+                      half_h=res["half_h"], object_id=res["object_id"],
+                      layout=layout, target=target, radius=radius)
+            if res["object_id"] != oid or res["lifted"] != [oid]:
+                target["reason"] = "wrong_object"
+                continue
+            heights[oid] = res["half_h"]
+            placed = evaluate()
+            if target["reason"] in ("missing", "not_released", "unstable"):
+                del heights[oid]
+            if len(placed) >= 3:
+                break
+        except LabError as exc:
+            heights.pop(oid, None)
+            target["reason"] = exc.code
+            metrics.setdefault("errors", []).append(f"{obj['name']}: {exc}")
+            if exc.code in ("no_clear_slot", "blocked_column"):
+                break
+    return evaluate()
 
 
 def _award(task: str, success: bool, duration: float, error_m: float | None,
@@ -258,35 +436,10 @@ def _run_benchmark_inner(lab: Laboratory, task: str) -> dict[str, Any]:
                         lab.stats["places"] += 1
                         lab.medals.award("first_place", note=f"误差 {error_m * 1000:.1f} mm")
         elif task == "multi_grasp":
-            zone = _zone_center(lab)
-            done: list[str] = []
-            attempted: set[str] = set()
-            for _attempt in range(6):
-                if len(done) >= 3:
-                    break
-                candidates = [o for o in _scene_objects(lab)
-                              if o["id"] not in attempted
-                              and float(np.linalg.norm(np.array(o["pos"][:2]) - zone[:2])) > 0.08]
-                if not candidates:
-                    break
-                obj = candidates[0]
-                attempted.add(obj["id"])
-                kind = "cube" if obj["kind"] == "stack_cube" else obj["kind"]
-                try:
-                    _park(lab)
-                    res = _pick_and_lift(lab, obj["color"], kind, lift=0.06,
-                                         hint_xy=(obj["pos"][0], obj["pos"][1]))
-                    if not res["lifted"]:
-                        metrics.setdefault("errors", []).append(f"{obj['name']} 未被夹起")
-                        continue
-                    _place_at(lab, zone[:2], hold_offset_z=res["hold_offset_z"],
-                              half_h=res["half_h"], object_id=res["object_id"])
-                    done.append(obj["name"])
-                except LabError as exc:
-                    metrics.setdefault("errors", []).append(f"{obj['name']}: {exc}")
-            success = len(done) >= 3
+            done = _multi_grasp(lab, metrics)
             metrics["placed"] = done
             metrics["placed_count"] = len(done)
+            success = len(done) >= 3
             if done:
                 lab.stats["places"] += len(done)
         elif task == "vision_grasp":
