@@ -186,7 +186,10 @@ def _place_at(lab: Laboratory, target_xy: np.ndarray, *, hold_offset_z: float = 
                 continue
             if "object" not in roles and "table" not in roles:
                 continue
-            if "obj_" + object_id in pair and any(g in sim.profile.finger_geoms for g in pair):
+            if (object_id in {sim.binding.geom_object_id.get(c["geom1_id"]),
+                               sim.binding.geom_object_id.get(c["geom2_id"])}
+                    and any(gid in sim.binding.finger_geom_ids
+                            for gid in (c["geom1_id"], c["geom2_id"]))):
                 continue
             seen.add(pair)
             target["collisions"].append({"pair": list(pair), "force_n": c["force"]})
