@@ -245,7 +245,7 @@ class VisionDetector:
         cam_pos: np.ndarray,
         cam_rot: np.ndarray,
         *,
-        min_area_px: int = MIN_AREA_PX,
+        min_area_px: int | None = None,
         ignore_world_points: Sequence[Sequence[float]] | None = None,
     ) -> list[Detection]:
         """在单帧 RGB-D 中检测物体。
@@ -257,7 +257,7 @@ class VisionDetector:
         intrinsics : {fx, fy, cx, cy}（可含 width/height/fovy_deg）
         cam_pos    : 相机光心在世界系的位置 (3,)
         cam_rot    : 相机在世界系的旋转矩阵 (3,3)，列向量即相机自身的 x/y/z 轴
-        min_area_px: 轮廓面积下限（像素²）
+        min_area_px: 轮廓面积下限（像素²）。省略时按低分辨率缩放，显式值不变。
         ignore_world_points: 世界坐标点列表（通常传当前 TCP），用于过滤"机械臂自身"
                               被当成灰色物体的候选；不包含任何物体真值坐标
 
@@ -267,6 +267,12 @@ class VisionDetector:
         cam_pos_a = np.asarray(cam_pos, dtype=np.float64).reshape(3)
         cam_rot_a = np.asarray(cam_rot, dtype=np.float64).reshape(3, 3)
         h, w = rgb_u8.shape[:2]
+
+        if min_area_px is None:
+            # 80 px 以 320×240 为基准。低配 240×180 时为 45 px，
+            # 高分辨率保持原阈值，避免漏掉原本可检测的小目标。
+            scale = min(1.0, (w * h) / (320 * 240))
+            min_area_px = max(MIN_DEPTH_SAMPLES, round(MIN_AREA_PX * scale))
 
         hsv_full = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2HSV_FULL)
         hue, sat, val = hsv_full[:, :, 0], hsv_full[:, :, 1], hsv_full[:, :, 2]
