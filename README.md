@@ -13,11 +13,13 @@
 
 ## 项目预览
 
-| 3D 实验室与控制 | RGB-D 视觉 |
+以下为 Godot 客户端连接本地 MuJoCo 后端运行时采集的截图；RGB-D 画面包含本次运行生成的图像与识别结果。
+
+| 3D 实验室与控制 | RGB-D 视觉与识别 |
 | --- | --- |
 | ![3D 实验室视图](Docs/screenshots/main-3d.png) | ![RGB-D 视觉界面](Docs/screenshots/vision.png) |
-| 训练与回放 | Python IDE |
-| ![训练界面](Docs/screenshots/train.png) | ![Python IDE](Docs/screenshots/ide.png) |
+| 示教录制 | Python IDE 实际运行 |
+| ![示教录制界面](Docs/screenshots/demo.png) | ![Python IDE 运行输出](Docs/screenshots/ide.png) |
 
 ## 功能
 
