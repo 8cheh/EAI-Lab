@@ -4,7 +4,7 @@
 
 项目由 **Godot 4 客户端**和 **Python 后端**组成。后端通过 MuJoCo 推进仿真并提供 HTTP/WebSocket 接口；客户端负责 3D 场景和交互。运行项目不需要真实机器人或云服务。
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![Godot 4.7](https://img.shields.io/badge/Godot-4.7-478CBF.svg)](https://godotengine.org/)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows-lightgrey.svg)](Docs/Installation.md)
@@ -112,4 +112,4 @@ EAI-Lab/
 
 ## 许可证与致谢
 
-本项目以 [MIT License](LICENSE) 发布。项目使用 [MuJoCo](https://mujoco.readthedocs.io/)、[Godot Engine](https://godotengine.org/)、[PyTorch](https://pytorch.org/) 及 `PythonBackend/requirements.txt` 中列出的开源依赖。部分客户端资源为 CC0，详见 [`GodotClient/assets/README.md`](GodotClient/assets/README.md)。
+本项目以 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布；该许可证不是 OSI 认可的开源许可证。项目使用 [MuJoCo](https://mujoco.readthedocs.io/)、[Godot Engine](https://godotengine.org/)、[PyTorch](https://pytorch.org/) 及 `PythonBackend/requirements.txt` 中列出的开源依赖。部分客户端资源为 CC0，详见 [`GodotClient/assets/README.md`](GodotClient/assets/README.md)。
