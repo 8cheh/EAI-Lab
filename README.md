@@ -116,6 +116,8 @@ EAI-Lab/
 
 本项目以 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 发布；该许可证不是 OSI 认可的开源许可证。项目使用 [MuJoCo](https://mujoco.readthedocs.io/)、[Godot Engine](https://godotengine.org/)、[PyTorch](https://pytorch.org/) 及 `PythonBackend/requirements.txt` 中列出的开源依赖。部分客户端资源为 CC0，详见 [`GodotClient/assets/README.md`](GodotClient/assets/README.md)。
 
+如果你需要商用或者其他涉及盈利的事情，请联系huangbache@outlook.com。合作也可以发送到这个邮箱。
+
 ## Star History
 
 <a href="https://star-history.com/#8cheh/EAI-Lab&Date">
