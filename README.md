@@ -118,12 +118,12 @@ EAI-Lab/
 
 如果你需要商用或者其他涉及盈利的事情，请联系huangbache@outlook.com。合作也可以发送到这个邮箱。
 
-## Star History
+## 欢迎点赞喵
 
-<a href="https://star-history.com/#8cheh/EAI-Lab&Date">
+<a href="https://www.star-history.com/?type=date&repos=8cheh%2FEAI-Lab">
  <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=8cheh/EAI-Lab&type=Date&theme=dark" />
-  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=8cheh/EAI-Lab&type=Date" />
-  <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=8cheh/EAI-Lab&type=Date" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=8cheh/EAI-Lab&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=8cheh/EAI-Lab&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=8cheh/EAI-Lab&type=date&legend=top-left" />
  </picture>
 </a>
