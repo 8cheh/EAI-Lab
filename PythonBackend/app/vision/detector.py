@@ -76,6 +76,7 @@ RING_PAD_PX: int = 6             # 局部背景环的扩张像素
 RING_MIN_SAMPLES: int = 20       # 背景环有效点数下限
 RING_PERCENTILE: float = 80.0    # 背景深度百分位（取"更远"的一侧）
 MIN_PROTRUSION_M: float = 0.008  # 物体顶面至少要比周围表面高出 8 mm 才算物体
+MIN_OBJECT_SURFACE_Z_M: float = 0.009  # 过滤斜视相机下贴桌目标区圆盘（z≈1.5~4 mm）
 
 # --------------------------------------------------------------------------- 形状判定
 CUBE_FILL_RATIO: float = 0.88        # 矩形度（面积/外接矩形）>= 此值判立方体
@@ -614,6 +615,10 @@ class VisionDetector:
         # 反投影：像素 + 深度 -> 相机系 -> 世界系
         p_cam = pixel_to_camera(u, v, depth_m, intrinsics)
         p_world = camera_to_world(p_cam, cam_pos, cam_rot)
+        # 斜视角（如 side_cam）下桌面平面目标区圆盘因透视深度梯度易通过局部凸出检测，
+        # 这里用真实反投影世界高度排除贴桌平面标记（实际实验物体表面高度均 ≥ 15 mm）
+        if float(p_world[2]) < MIN_OBJECT_SURFACE_Z_M:
+            return None
 
         return Detection(
             color=profile.name,

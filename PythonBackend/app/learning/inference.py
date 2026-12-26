@@ -20,7 +20,14 @@ from typing import Any, Callable, Sequence
 import numpy as np
 import torch
 
-from .dataset import OBS_DIM_BASE, OBS_DIM_VELOCITY
+from .dataset import (
+    OBS_DIM_BASE,
+    OBS_DIM_TASK_STATE,
+    OBS_DIM_TASK_STATE_VEL,
+    OBS_DIM_VELOCITY,
+    Normalizer,
+    extract_task_state_obs,
+)
 from .model import load_policy
 
 DEFAULT_JOINT_NAMES = ["J1", "J2", "J3", "J4", "J5", "J6"]
@@ -76,12 +83,29 @@ class PolicyRunner:
             raise ValueError(
                 f"归一化维度 {self.normalizer.dim} 与模型观测维度 {self.obs_dim} 不一致"
             )
-        if self.obs_dim not in (OBS_DIM_BASE, OBS_DIM_VELOCITY):
+        supported_dims = (OBS_DIM_BASE, OBS_DIM_VELOCITY, OBS_DIM_TASK_STATE, OBS_DIM_TASK_STATE_VEL)
+        if self.obs_dim not in supported_dims:
             raise ValueError(
-                f"不支持的观测维度 {self.obs_dim}（只支持 {OBS_DIM_BASE} 或 {OBS_DIM_VELOCITY} 维）"
+                f"不支持的观测维度 {self.obs_dim}（只支持 {supported_dims} 维）"
             )
-        self.include_velocity = self.obs_dim == OBS_DIM_VELOCITY
+        self.obs_mode = str(
+            self.meta.get(
+                "obs_mode",
+                "task_state" if self.obs_dim in (OBS_DIM_TASK_STATE, OBS_DIM_TASK_STATE_VEL) else "proprio",
+            )
+        )
+        self.action_mode = str(self.meta.get("action_mode", "raw"))
+        self.policy_hz = float(self.meta.get("policy_hz", 10.0) or 10.0)
+        self.task_binding: dict[str, Any] = dict(self.meta.get("task_binding") or {})
+        self.include_velocity = self.obs_dim in (OBS_DIM_VELOCITY, OBS_DIM_TASK_STATE_VEL)
         self.act_dim = int(self.model.act_dim)
+
+        act_norm_dict = self.meta.get("action_normalizer")
+        self.action_normalizer: Normalizer | None = (
+            Normalizer.from_dict(act_norm_dict)
+            if isinstance(act_norm_dict, dict)
+            else None
+        )
 
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
@@ -104,18 +128,36 @@ class PolicyRunner:
         self,
         snapshot: dict[str, Any],
         joint_names: Sequence[str] | None = None,
+        *,
+        goal_pos: Sequence[float] | np.ndarray | None = None,
+        target_object_name: str | None = None,
     ) -> np.ndarray:
         """从 ``Simulator.snapshot()`` 字典构造观测向量（float32）。
 
-        顺序：``q(6) + tcp.pos(3) + tcp.euler(3) + gripper.opening_m(1)``；
-        若模型训练时包含速度，再追加 ``qd(6)``。缺字段/NaN 会抛 ValueError，
-        不会用 0 静默填充。
+        - v1 ``proprio``：13/19 维（``q + tcp.pos + tcp.euler + gripper [+ qd]``）；
+        - v2 ``task_state``：32/38 维（共用 ``dataset.extract_task_state_obs``）。
         """
         if not isinstance(snapshot, dict):
             raise TypeError(f"snapshot 必须是 dict，实际为 {type(snapshot).__name__}")
         names = list(joint_names) if joint_names is not None else list(self.joint_names)
         if len(names) != 6:
             raise ValueError(f"joint_names 必须包含 6 个关节名，实际为 {names!r}")
+
+        if self.obs_mode == "task_state":
+            eff_goal = goal_pos if goal_pos is not None else self.task_binding.get("goal_pos")
+            if eff_goal is None:
+                raise ValueError("task_state 推理缺少 goal_pos（请从场景目标区传入或绑定在模型中）")
+            eff_obj = target_object_name or self.task_binding.get("target_object")
+            vector = extract_task_state_obs(
+                snapshot,
+                target_object_name=eff_obj,
+                goal_pos=eff_goal,
+                include_velocity=self.include_velocity,
+                joint_names=names,
+            )
+            if vector.shape != (self.obs_dim,):
+                raise ValueError(f"构造出的观测形状 {vector.shape} 与模型要求 {(self.obs_dim,)} 不一致")
+            return vector
 
         joints = snapshot.get("joints")
         if not isinstance(joints, list):
@@ -171,12 +213,14 @@ class PolicyRunner:
 
     # ---------------------------------------------------------------- 推理
     def act(self, obs: Any) -> np.ndarray:
-        """输入一帧观测，返回 7 维动作（``numpy.float32``，形状 ``(7,)``）。"""
+        """输入一帧观测，返回 7 维反归一化后的动作（``numpy.float32``，形状 ``(7,)``）。"""
         vector = self._coerce_observation(obs)
         transformed = self.normalizer.transform(vector.reshape(1, -1))
         with torch.no_grad():
             x = torch.from_numpy(transformed).to(self.device)
             output = self.model(x).detach().to("cpu").numpy().reshape(-1)
+        if self.action_normalizer is not None:
+            output = self.action_normalizer.inverse_transform(output.reshape(1, -1)).reshape(-1)
         action = np.asarray(output, dtype=np.float32)
         if action.shape != (self.act_dim,):
             raise RuntimeError(
@@ -186,9 +230,41 @@ class PolicyRunner:
             raise RuntimeError("策略输出了 NaN/Inf 动作，拒绝下发")
         return action
 
-    def act_snapshot(self, snapshot: dict[str, Any]) -> np.ndarray:
+    def decode_action(
+        self,
+        action: Sequence[float] | np.ndarray,
+        q_now: Sequence[float] | np.ndarray,
+        *,
+        max_gripper_m: float = 0.056,
+    ) -> tuple[np.ndarray, float]:
+        """将模型输出的 7 维动作解码为实际下发给执行器的 ``(q_target, gripper_opening_m)``。"""
+        a = np.asarray(action, dtype=np.float64).reshape(-1)
+        if a.size < 7:
+            raise ValueError(f"策略动作维度不足：{a.shape}")
+        q_cur = np.asarray(q_now, dtype=np.float64).reshape(6)
+        if self.action_mode == "delta_q":
+            q_target = q_cur + np.clip(a[:6], -0.45, 0.45)
+        else:
+            q_target = a[:6].copy()
+        grip = float(np.clip(a[6], 0.0, float(max_gripper_m)))
+        return q_target, grip
+
+    def act_snapshot(
+        self,
+        snapshot: dict[str, Any],
+        *,
+        goal_pos: Sequence[float] | np.ndarray | None = None,
+        target_object_name: str | None = None,
+    ) -> np.ndarray:
         """便捷方法：snapshot -> 动作。"""
-        return self.act(self.build_obs(snapshot, self.joint_names))
+        return self.act(
+            self.build_obs(
+                snapshot,
+                self.joint_names,
+                goal_pos=goal_pos,
+                target_object_name=target_object_name,
+            )
+        )
 
     # ---------------------------------------------------------------- rollout
     def rollout(

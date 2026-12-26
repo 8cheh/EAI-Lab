@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ..config import SETTINGS
 from ..lab import LabError, Laboratory
-from ..simulation.scene import COLOR_RGB
+from ..simulation.scene import COLOR_RGB, PRESETS, PRESET_DESCRIPTIONS
 from .script_runner import ScriptRunner
 
 logger = logging.getLogger("eai.api")
@@ -552,8 +552,28 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     @app.post("/api/plan/cartesian")
     def plan_cartesian(request: Request, payload: dict = Body(...)):
         try:
-            return _ok(L(request).plan_cartesian(payload.get("position"), payload.get("euler"),
-                                                 float(payload.get("speed", 0.1))))
+            return _ok(L(request).plan_cartesian(
+                payload.get("position"),
+                payload.get("euler"),
+                float(payload.get("speed", 0.1)),
+                check_obstacles=bool(payload.get("check_obstacles", True)),
+            ))
+        except Exception as exc:
+            return _err(exc)
+
+    @app.post("/api/plan/collision_free")
+    def plan_collision_free(request: Request, payload: dict = Body(...)):
+        try:
+            return _ok(L(request).plan_collision_free(
+                q_goal=payload.get("q") or payload.get("q_goal"),
+                position=payload.get("position"),
+                euler=payload.get("euler"),
+                quat=payload.get("quat"),
+                speed=float(payload.get("speed", 1.0)),
+                seed=int(payload.get("seed", 0) or 0),
+                max_iters=int(payload.get("max_iters", 800) or 800),
+                include_objects=bool(payload.get("include_objects", False)),
+            ))
         except Exception as exc:
             return _err(exc)
 
@@ -605,8 +625,52 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             return _err(exc)
 
     @app.get("/api/scene/presets")
-    def scene_presets():
-        return ["basic", "pick_place", "stacking", "vision", "random_7"]
+    def scene_presets(details: bool = False):
+        names = list(PRESETS.keys()) + ["random_7"]
+        if details:
+            return [
+                {
+                    "name": n,
+                    "title": PRESET_DESCRIPTIONS.get(n, {}).get("title", n),
+                    "challenge": PRESET_DESCRIPTIONS.get(n, {}).get("challenge", "随机固定种子场景"),
+                }
+                for n in names
+            ]
+        return names
+
+    # --------------------------------------------------------------- 任务引擎
+    @app.get("/api/task/status")
+    def task_status(request: Request):
+        return L(request).task_status()
+
+    @app.post("/api/task/spec")
+    def task_spec_set(request: Request, payload: dict = Body(...)):
+        try:
+            spec = payload.get("task", payload)
+            return _ok(L(request).set_task_spec(spec))
+        except Exception as exc:
+            return _err(exc)
+
+    @app.post("/api/task/reset")
+    def task_reset(request: Request, payload: dict = Body(default={})):
+        try:
+            seed = payload.get("seed")
+            return _ok(L(request).reset_task(
+                seed=int(seed) if seed is not None else None,
+                randomize=bool(payload.get("randomize", False)),
+                object_jitter_xy=(
+                    float(payload["object_jitter_xy"])
+                    if payload.get("object_jitter_xy") is not None
+                    else None
+                ),
+                zone_jitter_xy=(
+                    float(payload["zone_jitter_xy"])
+                    if payload.get("zone_jitter_xy") is not None
+                    else None
+                ),
+            ))
+        except Exception as exc:
+            return _err(exc)
 
     # --------------------------------------------------------------- 视觉
     @app.get("/api/vision/capture")
@@ -631,6 +695,29 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         except Exception as exc:
             return _err(exc)
 
+    @app.get("/api/vision/detect_multiview")
+    def vision_detect_multiview(
+        request: Request,
+        color: str | None = None,
+        shape: str | None = None,
+        cameras: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        allow_active_scan: bool = False,
+    ):
+        try:
+            cam_list = [c.strip() for c in cameras.split(",") if c.strip()] if cameras else None
+            return _ok(L(request).detect_multiview(
+                color=color,
+                shape=shape,
+                cameras=cam_list,
+                width=width,
+                height=height,
+                allow_active_scan=allow_active_scan,
+            ))
+        except Exception as exc:
+            return _err(exc)
+
     @app.post("/api/vision/pick")
     def vision_pick(request: Request, payload: dict = Body(default={})):
         try:
@@ -638,7 +725,10 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
                 color=payload.get("color"), shape=payload.get("shape"),
                 approach_h=float(payload.get("approach_h", 0.12)),
                 grasp_depth=float(payload.get("grasp_depth", 0.012)),
-                camera=payload.get("camera", "top_cam")))
+                camera=payload.get("camera", "top_cam"),
+                multiview=bool(payload.get("multiview", False)),
+                avoid_obstacles=bool(payload.get("avoid_obstacles", False)),
+            ))
         except Exception as exc:
             return _err(exc)
 
@@ -813,6 +903,28 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         except Exception as exc:
             return _err(exc)
 
+    @app.post("/api/demos/collect_batch")
+    def demos_collect_batch(request: Request, payload: dict = Body(default={})):
+        try:
+            return _ok(L(request).collect_demos(
+                task=str(payload.get("task", "pick_place")),
+                n_episodes=int(payload.get("n_episodes", 20) or 20),
+                base_seed=int(payload.get("base_seed", 0) or 0),
+                randomize=bool(payload.get("randomize", True)),
+                object_jitter_xy=(
+                    float(payload["object_jitter_xy"])
+                    if payload.get("object_jitter_xy") is not None
+                    else None
+                ),
+                zone_jitter_xy=(
+                    float(payload["zone_jitter_xy"])
+                    if payload.get("zone_jitter_xy") is not None
+                    else None
+                ),
+            ))
+        except Exception as exc:
+            return _err(exc)
+
     # --------------------------------------------------------------- 训练
     @app.post("/api/training/start")
     def training_start(request: Request, payload: dict = Body(...)):
@@ -859,19 +971,44 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     @app.post("/api/models/{model_id}/infer")
     def model_infer(request: Request, model_id: int, payload: dict = Body(default={})):
         try:
-            return _ok(L(request).model_infer(steps=int(payload.get("steps", 200)),
-                                              hz=float(payload.get("hz", 10.0)),
-                                              model_id=model_id,
-                                              record=bool(payload.get("record", True))))
+            raw_hz = payload.get("hz")
+            return _ok(L(request).model_infer(
+                steps=int(payload.get("steps", 200)),
+                hz=float(raw_hz) if raw_hz is not None else None,
+                model_id=model_id,
+                record=bool(payload.get("record", True)),
+            ))
+        except Exception as exc:
+            return _err(exc)
+
+    @app.post("/api/models/{model_id}/eval")
+    def model_eval(request: Request, model_id: int, payload: dict = Body(default={})):
+        try:
+            return _ok(L(request).model_eval(
+                model_id=model_id,
+                episodes=int(payload.get("episodes", 10) or 10),
+                eval_seed=int(payload.get("eval_seed", 1000) or 1000),
+                randomize=bool(payload.get("randomize", True)),
+                max_steps=int(payload.get("max_steps", 120) or 120),
+                object_jitter_xy=(
+                    float(payload["object_jitter_xy"])
+                    if payload.get("object_jitter_xy") is not None
+                    else None
+                ),
+                preset=payload.get("preset"),
+            ))
         except Exception as exc:
             return _err(exc)
 
     @app.post("/api/models/infer")
     def model_infer_current(request: Request, payload: dict = Body(default={})):
         try:
-            return _ok(L(request).model_infer(steps=int(payload.get("steps", 200)),
-                                              hz=float(payload.get("hz", 10.0)),
-                                              record=bool(payload.get("record", True))))
+            raw_hz = payload.get("hz")
+            return _ok(L(request).model_infer(
+                steps=int(payload.get("steps", 200)),
+                hz=float(raw_hz) if raw_hz is not None else None,
+                record=bool(payload.get("record", True)),
+            ))
         except Exception as exc:
             return _err(exc)
 
@@ -1056,8 +1193,13 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         try:
             model_id = payload.get("model_id")
             episodes = int(payload.get("episodes", 10) or 10)
+            raw_seed = payload.get("eval_seed")
+            eval_seed = int(raw_seed) if raw_seed is not None else None
             return _ok(L(request).rl_infer(
-                int(model_id) if model_id is not None else None, episodes))
+                int(model_id) if model_id is not None else None,
+                episodes,
+                eval_seed=eval_seed,
+            ))
         except Exception as exc:
             return _err(exc)
 
@@ -1067,8 +1209,16 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             model_id = payload.get("model_id")
             steps = int(payload.get("steps", 500) or 500)
             record = bool(payload.get("record", True))
+            raw_seed = payload.get("seed")
+            seed = int(raw_seed) if raw_seed is not None else None
+            realtime = bool(payload.get("realtime", True))
             return _ok(L(request).rl_play(
-                int(model_id) if model_id is not None else None, steps, record))
+                int(model_id) if model_id is not None else None,
+                steps,
+                record,
+                seed=seed,
+                realtime=realtime,
+            ))
         except Exception as exc:
             return _err(exc)
 

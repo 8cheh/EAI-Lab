@@ -211,6 +211,13 @@ def plan_joint(
 
 
 # ------------------------------------------------------------ 笛卡尔空间
+def _has_scene_obstacles(kin) -> bool:
+    binding = getattr(kin, "binding", None)
+    if binding is None:
+        return False
+    return "obstacle" in binding.geom_roles.values()
+
+
 def plan_cartesian(
     kin,
     q_start: np.ndarray,
@@ -222,15 +229,24 @@ def plan_cartesian(
     max_linear_speed: float = 0.10,
     step_m: float = 0.006,
     check_collision_fn: Callable[[np.ndarray], bool] | None = None,
+    check_obstacles: bool = True,
 ) -> Trajectory:
     """笛卡尔直线：位置线性插值 + 姿态球面插值，逐点 IK 求解成关节轨迹。
 
     IK 在某采样点失败或碰撞检测不通过时抛出 PlanningError，整条轨迹作废。
+    当场景存在静态障碍物且 ``check_obstacles=True`` 时，自动检测机械臂/夹爪与障碍物干涉。
     """
     if not math.isfinite(max_linear_speed) or max_linear_speed <= 0:
         raise PlanningError("末端速度必须是大于 0 的有限数", code="invalid_speed")
     if not math.isfinite(step_m) or step_m <= 0:
         raise PlanningError("采样间距必须是大于 0 的有限数", code="invalid_step")
+
+    effective_collision_fn = check_collision_fn
+    if effective_collision_fn is None and check_obstacles and _has_scene_obstacles(kin):
+        if hasattr(kin, "is_state_colliding"):
+            effective_collision_fn = lambda q: bool(
+                kin.is_state_colliding(q, include_obstacles=True, include_table=False)
+            )
 
     dof = int(getattr(kin, "dof", 6))
     q0 = np.asarray(q_start, dtype=np.float64).reshape(dof)
@@ -272,7 +288,7 @@ def plan_cartesian(
         if not res.ok:
             failures.append({"alpha": float(a), "pos": pos_i.tolist(), "message": res.message})
             break
-        if check_collision_fn is not None and check_collision_fn(res.q):
+        if effective_collision_fn is not None and effective_collision_fn(res.q):
             raise PlanningError(
                 f"笛卡尔轨迹在路径 {float(a) * 100:.0f}% 处检测到碰撞，已拒绝该轨迹",
                 code="collision_detected",
@@ -318,6 +334,385 @@ def plan_cartesian(
             "distance_m": dist,
         },
         tcp_path=_downsample_points(tcp_pts, MAX_TCP_PATH_POINTS),
+    )
+
+
+# ------------------------------------------------------------ 避障轨迹规划
+def _edge_free(
+    q_a: np.ndarray,
+    q_b: np.ndarray,
+    check_collision_fn: Callable[[np.ndarray], bool],
+    resolution: float = 0.05,
+) -> bool:
+    dist = float(np.linalg.norm(q_b - q_a))
+    steps = max(1, int(math.ceil(dist / max(resolution, 1e-3))))
+    for i in range(1, steps + 1):
+        alpha = i / float(steps)
+        q = q_a * (1.0 - alpha) + q_b * alpha
+        if check_collision_fn(q):
+            return False
+    return True
+
+
+def _time_parameterize_path(
+    path: Sequence[np.ndarray],
+    *,
+    kin,
+    label: str,
+    kind: str = "collision_free",
+    speed_scale: float = 1.0,
+    samples: int = 180,
+    meta: dict[str, Any] | None = None,
+) -> Trajectory:
+    """沿已验证无碰撞的分段关节路径做弧长五次多项式时间参数化。
+
+    所有重采样点严格落在验证过的直线关节段上，绝不因样条过冲撞入障碍物，
+    且起止速度与加速度平滑为零。
+    """
+    pts = [np.asarray(p, dtype=np.float64).reshape(-1) for p in path]
+    dof = int(pts[0].size)
+    names, vels, accs = _resolve_joint_specs(dof, kin=kin)
+    if not math.isfinite(speed_scale) or speed_scale <= 0:
+        raise PlanningError("speed_scale 必须大于 0", code="invalid_speed")
+
+    seg_lens = [float(np.linalg.norm(pts[i + 1] - pts[i])) for i in range(len(pts) - 1)]
+    cum = [0.0]
+    for sl in seg_lens:
+        cum.append(cum[-1] + sl)
+    total_len = cum[-1]
+
+    # 按各段最慢关节速度/加速度估算总时长
+    duration = 0.45
+    total_abs_dq = np.zeros(dof, dtype=np.float64)
+    for i in range(len(pts) - 1):
+        total_abs_dq += np.abs(pts[i + 1] - pts[i])
+    for j in range(dof):
+        if total_abs_dq[j] < 1e-9:
+            continue
+        vmax = float(vels[j]) * speed_scale
+        amax = float(accs[j]) * speed_scale
+        t_vel = 1.875 * float(total_abs_dq[j]) / max(vmax, 1e-6)
+        t_acc = math.sqrt(5.7735 * float(total_abs_dq[j]) / max(amax, 1e-6))
+        duration = max(duration, t_vel, t_acc)
+    duration = float(max(duration, 0.45))
+
+    n_samples = max(20, int(samples))
+    ts = np.linspace(0.0, duration, n_samples)
+    waypoints = np.zeros((n_samples, dof), dtype=np.float64)
+    if total_len < 1e-9:
+        waypoints[:] = pts[0]
+    else:
+        for k, t in enumerate(ts):
+            arc = quintic(float(t) / duration) * total_len
+            seg_idx = 0
+            while seg_idx < len(seg_lens) - 1 and cum[seg_idx + 1] < arc:
+                seg_idx += 1
+            sl = seg_lens[seg_idx]
+            local = 0.0 if sl < 1e-12 else (arc - cum[seg_idx]) / sl
+            local = min(1.0, max(0.0, local))
+            waypoints[k] = pts[seg_idx] * (1.0 - local) + pts[seg_idx + 1] * local
+        waypoints[0] = pts[0]
+        waypoints[-1] = pts[-1]
+
+    tcp_path: list[list[float]] = []
+    if kin is not None and getattr(kin, "dof", dof) == dof:
+        idxs = np.linspace(0, len(waypoints) - 1, min(len(waypoints), MAX_TCP_PATH_POINTS)).round().astype(int)
+        raw_pts = [kin.fk(waypoints[int(idx)])[0] for idx in idxs]
+        tcp_path = _downsample_points(raw_pts, MAX_TCP_PATH_POINTS)
+
+    out_meta = {
+        "q_from": pts[0].tolist(),
+        "q_to": pts[-1].tolist(),
+        "path_nodes": len(pts),
+        "joint_length_rad": round(total_len, 4),
+    }
+    if meta:
+        out_meta.update(meta)
+    return Trajectory(
+        kind=kind,
+        label=label,
+        times=ts,
+        waypoints=waypoints,
+        duration=duration,
+        warnings=[],
+        meta=out_meta,
+        tcp_path=tcp_path,
+    )
+
+
+def plan_collision_free(
+    kin,
+    q_start: Sequence[float] | np.ndarray,
+    q_goal: Sequence[float] | np.ndarray,
+    *,
+    label: str = "避障轨迹规划",
+    max_iters: int = 800,
+    step_rad: float = 0.22,
+    edge_resolution: float = 0.05,
+    shortcut_rounds: int = 60,
+    seed: int = 0,
+    speed_scale: float = 1.0,
+    check_collision_fn: Callable[[np.ndarray], bool] | None = None,
+) -> Trajectory:
+    """关节空间 Bi-directional RRT-Connect 避障规划 + 随机剪枝 + 五次多项式时间参数化。
+
+    所有状态与连边均通过真实 MuJoCo 碰撞检测（含桌面、障碍物与自碰撞）。
+    """
+    dof = int(getattr(kin, "dof", 6))
+    q0 = kin.clamp(np.asarray(q_start, dtype=np.float64).reshape(dof))
+    q1 = kin.clamp(np.asarray(q_goal, dtype=np.float64).reshape(dof))
+    col_fn = check_collision_fn or (
+        lambda q: bool(kin.is_state_colliding(q, include_obstacles=True, include_table=True))
+    )
+
+    if col_fn(q0):
+        raise PlanningError("避障规划失败：起始关节姿态已处于碰撞状态", code="collision_detected",
+                            detail={"where": "start"})
+    if col_fn(q1):
+        raise PlanningError("避障规划失败：目标关节姿态已处于碰撞状态", code="collision_detected",
+                            detail={"where": "goal"})
+
+    # 快速路径：关节直线已无碰撞
+    if _edge_free(q0, q1, col_fn, resolution=edge_resolution):
+        return _time_parameterize_path(
+            [q0, q1],
+            kin=kin,
+            label=label,
+            speed_scale=speed_scale,
+            meta={"planner": "direct_free", "rrt_iters": 0},
+        )
+
+    rng = np.random.default_rng(int(seed))
+    lower = np.asarray(kin.lower, dtype=np.float64)
+    upper = np.asarray(kin.upper, dtype=np.float64)
+
+    # 双树：nodes 存储关节角，parents 存储父下标
+    tree_a_nodes: list[np.ndarray] = [q0]
+    tree_a_parents: list[int] = [-1]
+    tree_b_nodes: list[np.ndarray] = [q1]
+    tree_b_parents: list[int] = [-1]
+
+    def nearest_idx(nodes: list[np.ndarray], q: np.ndarray) -> int:
+        arr = np.asarray(nodes, dtype=np.float64)
+        dists = np.linalg.norm(arr - q[None, :], axis=1)
+        return int(np.argmin(dists))
+
+    def step_toward(q_from: np.ndarray, q_to: np.ndarray, step: float) -> np.ndarray:
+        diff = q_to - q_from
+        d = float(np.linalg.norm(diff))
+        if d <= step:
+            return q_to.copy()
+        return q_from + diff * (step / d)
+
+    def extend(nodes: list[np.ndarray], parents: list[int], q_target: np.ndarray) -> tuple[str, int]:
+        idx = nearest_idx(nodes, q_target)
+        q_near = nodes[idx]
+        q_new = step_toward(q_near, q_target, step_rad)
+        if _edge_free(q_near, q_new, col_fn, resolution=edge_resolution):
+            nodes.append(q_new)
+            parents.append(idx)
+            new_idx = len(nodes) - 1
+            if float(np.linalg.norm(q_new - q_target)) < 1e-6:
+                return "reached", new_idx
+            return "advanced", new_idx
+        return "trapped", idx
+
+    def connect(nodes: list[np.ndarray], parents: list[int], q_target: np.ndarray) -> tuple[str, int]:
+        status = "advanced"
+        last_idx = -1
+        while status == "advanced":
+            status, last_idx = extend(nodes, parents, q_target)
+        return status, last_idx
+
+    def extract(nodes: list[np.ndarray], parents: list[int], idx: int) -> list[np.ndarray]:
+        seq: list[np.ndarray] = []
+        cur = idx
+        while cur >= 0:
+            seq.append(nodes[cur])
+            cur = parents[cur]
+        seq.reverse()
+        return seq
+
+    # 启发式高抬避障点（肩肘略回收，便于跨越桌面隔板）
+    mid_q = 0.5 * (q0 + q1)
+    high_bias = mid_q.copy()
+    if dof >= 3:
+        high_bias[1] = float(np.clip(min(q0[1], q1[1]) - 0.35, lower[1], upper[1]))
+        high_bias[2] = float(np.clip(min(q0[2], q1[2]) - 0.35, lower[2], upper[2]))
+
+    connected_path: list[np.ndarray] | None = None
+    swapped = False
+    used_iters = 0
+    for it in range(1, max(10, int(max_iters)) + 1):
+        used_iters = it
+        p = float(rng.random())
+        if p < 0.12:
+            q_rand = tree_b_nodes[0].copy()
+        elif p < 0.25:
+            q_rand = np.clip(high_bias + rng.normal(0.0, 0.25, size=dof), lower, upper)
+        else:
+            q_rand = rng.uniform(lower, upper)
+
+        st_a, idx_a = extend(tree_a_nodes, tree_a_parents, q_rand)
+        if st_a != "trapped":
+            q_new = tree_a_nodes[idx_a]
+            st_b, idx_b = connect(tree_b_nodes, tree_b_parents, q_new)
+            if st_b == "reached":
+                path_a = extract(tree_a_nodes, tree_a_parents, idx_a)
+                path_b = extract(tree_b_nodes, tree_b_parents, idx_b)
+                path_b.reverse()
+                raw = path_a + path_b[1:]
+                if swapped:
+                    raw.reverse()
+                connected_path = raw
+                break
+
+        # 交替扩展两棵树
+        tree_a_nodes, tree_b_nodes = tree_b_nodes, tree_a_nodes
+        tree_a_parents, tree_b_parents = tree_b_parents, tree_a_parents
+        swapped = not swapped
+
+    if connected_path is None:
+        raise PlanningError(
+            f"Bi-RRT-Connect 在 {max_iters} 次迭代内未找到无碰撞路径",
+            code="no_collision_free_path",
+            detail={"max_iters": max_iters, "tree_sizes": [len(tree_a_nodes), len(tree_b_nodes)]},
+        )
+
+    # 随机路径剪枝（Random Shortcutting）
+    path = list(connected_path)
+    for _ in range(max(0, int(shortcut_rounds))):
+        if len(path) <= 2:
+            break
+        i = int(rng.integers(0, len(path) - 2))
+        j = int(rng.integers(i + 2, len(path)))
+        if _edge_free(path[i], path[j], col_fn, resolution=edge_resolution):
+            path = path[:i + 1] + path[j:]
+
+    return _time_parameterize_path(
+        path,
+        kin=kin,
+        label=label,
+        speed_scale=speed_scale,
+        meta={
+            "planner": "bi_rrt_connect",
+            "rrt_iters": used_iters,
+            "raw_nodes": len(connected_path),
+            "shortcut_nodes": len(path),
+        },
+    )
+
+
+def _segment_hits_box_2d(
+    p0: np.ndarray,
+    p1: np.ndarray,
+    box_min_xy: np.ndarray,
+    box_max_xy: np.ndarray,
+    samples: int = 24,
+) -> bool:
+    for a in np.linspace(0.0, 1.0, samples):
+        pt = p0 * (1.0 - a) + p1 * a
+        if (
+            box_min_xy[0] <= pt[0] <= box_max_xy[0]
+            and box_min_xy[1] <= pt[1] <= box_max_xy[1]
+        ):
+            return True
+    return False
+
+
+def plan_clearance_transport(
+    kin,
+    q_start: Sequence[float] | np.ndarray,
+    target_pos: Sequence[float] | np.ndarray,
+    target_quat: Sequence[float] | np.ndarray,
+    fixtures: Sequence[Any],
+    *,
+    held_height_m: float = 0.04,
+    clearance_margin_m: float = 0.055,
+    speed_scale: float = 0.85,
+    seed: int = 0,
+    label: str = "越障搬运规划",
+) -> Trajectory:
+    """面向手持物体的越障搬运规划：检测路径上的障碍高度并自动生成安全越障通道。"""
+    dof = int(getattr(kin, "dof", 6))
+    q0 = kin.clamp(np.asarray(q_start, dtype=np.float64).reshape(dof))
+    p0, _ = kin.fk(q0)
+    p1 = np.asarray(target_pos, dtype=np.float64).reshape(3)
+    tquat = np.asarray(target_quat, dtype=np.float64).reshape(4)
+    tquat = tquat / max(float(np.linalg.norm(tquat)), 1e-12)
+
+    col_fn = lambda q: bool(kin.is_state_colliding(q, include_obstacles=True, include_table=True))
+
+    # 计算横跨起点到目标线段上所有可能干涉的障碍物最大顶面高度
+    max_obs_top = 0.0
+    pad_xy = 0.055
+    for fix in fixtures:
+        cx, cy, cz = float(fix.pos[0]), float(fix.pos[1]), float(fix.pos[2])
+        if fix.kind == "cylinder":
+            hx = hy = float(fix.size[0])
+            hz = float(fix.size[1])
+        else:
+            hx, hy, hz = float(fix.size[0]), float(fix.size[1]), float(fix.size[2])
+        top_z = cz + hz
+        bot_z = cz - hz
+        # 仅考虑位于桌面下方空间、且可能挡住搬运高度的障碍物（忽略高空遮挡棚）
+        if bot_z > 0.20:
+            continue
+        bmin = np.array([cx - hx - pad_xy, cy - hy - pad_xy], dtype=np.float64)
+        bmax = np.array([cx + hx + pad_xy, cy + hy + pad_xy], dtype=np.float64)
+        if _segment_hits_box_2d(p0[:2], p1[:2], bmin, bmax):
+            max_obs_top = max(max_obs_top, top_z)
+
+    # EAI-A6 夹爪指尖位于 TCP 下方 37 mm；安全高度需覆盖障碍顶面 + 物体高度 + 37 mm 指尖余量 + 安全边距
+    safe_z = max(float(p0[2]), float(p1[2]))
+    if max_obs_top > 0.0:
+        safe_z = max(safe_z, max_obs_top + float(held_height_m) + float(clearance_margin_m) + 0.037)
+        safe_z = min(safe_z, 0.34)
+
+    via_positions: list[np.ndarray] = []
+    if max_obs_top > 0.0 and safe_z > max(float(p0[2]), float(p1[2])) + 0.015:
+        via_positions = [
+            np.array([float(p0[0]), float(p0[1]), safe_z], dtype=np.float64),
+            np.array([float(0.5 * (p0[0] + p1[0])), float(0.5 * (p0[1] + p1[1])), safe_z], dtype=np.float64),
+            np.array([float(p1[0]), float(p1[1]), safe_z], dtype=np.float64),
+            p1,
+        ]
+    else:
+        via_positions = [p1]
+
+    # 逐点求解无碰撞 IK，并用碰撞安全校验串联
+    q_chain: list[np.ndarray] = [q0]
+    q_prev = q0
+    for idx, vp in enumerate(via_positions):
+        ik = kin.ik_closest(vp, target_quat=tquat, q_prev=q_prev, pos_tol=3e-3, rot_tol=0.06)
+        if not ik.ok:
+            ik = kin.ik(vp, target_quat=tquat, q_seed=q_prev, pos_tol=4e-3, rot_tol=0.08)
+        if not ik.ok:
+            raise PlanningError(
+                f"越障搬运第 {idx + 1} 个途径点 IK 失败：{ik.message}",
+                code="cartesian_ik_failed",
+                detail={"via_index": idx, "pos": vp.tolist()},
+            )
+        q_next = ik.q
+        if not _edge_free(q_prev, q_next, col_fn, resolution=0.05):
+            # 若相邻途径点直连碰障碍，自动退回 Bi-RRT-Connect 拼接
+            sub = plan_collision_free(
+                kin, q_prev, q_next, seed=seed + idx, speed_scale=speed_scale, check_collision_fn=col_fn
+            )
+            step_stride = max(1, len(sub.waypoints) // 16)
+            q_chain.extend(list(sub.waypoints[step_stride::step_stride]))
+            if not np.allclose(q_chain[-1], q_next):
+                q_chain.append(q_next)
+        else:
+            q_chain.append(q_next)
+        q_prev = q_next
+
+    return _time_parameterize_path(
+        q_chain,
+        kin=kin,
+        label=label,
+        speed_scale=speed_scale,
+        meta={"planner": "clearance_transport", "safe_z_m": round(safe_z, 4), "max_obs_top_m": round(max_obs_top, 4)},
     )
 
 

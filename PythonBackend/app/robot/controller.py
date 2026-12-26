@@ -200,6 +200,7 @@ class RobotController:
         quat=None,
         speed: float = 0.1,
         label: str | None = None,
+        check_obstacles: bool = True,
     ) -> dict[str, Any]:
         """笛卡尔直线运动到目标位姿。会先规划（逐点 IK），规划失败抛 PlanningError。"""
         with self.lock:
@@ -214,6 +215,7 @@ class RobotController:
                     target_quat=quat,
                     label=label or "末端直线运动",
                     max_linear_speed=speed,
+                    check_obstacles=check_obstacles,
                 )
             except PlanningError as exc:
                 self.last_error = str(exc)
