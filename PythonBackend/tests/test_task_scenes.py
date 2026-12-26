@@ -354,3 +354,50 @@ def test_occlusion_multiview_and_task_rest_api(tmp_path: Path) -> None:
             assert len(cf_res["tcp_path"]) >= 2
     finally:
         db.close()
+
+
+def test_ws_state_task_eval_and_hot_reset_zone_broadcast(tmp_path: Path) -> None:
+    """验证 WS state 实时附带 task_eval，且热重置移动目标区时会递增 scene_revision 并推送 scene_model。"""
+    db = Database(tmp_path / "task_ws.sqlite3")
+    lab = Laboratory(scene_name="push_goal", realtime=False, start_engine=False, db=db)
+    app = create_app(lab)
+    try:
+        with TestClient(app) as client:
+            with client.websocket_connect("/ws") as ws:
+                hello = ws.receive_json()
+                assert hello["type"] == "hello"
+                rev0 = int(hello["scene_revision"])
+
+                # 1) WS state 帧必须包含与 REST 一致的 task_eval
+                client.post("/api/sim/step", json={"n": 2})
+                st_msg = None
+                for _ in range(40):
+                    msg = ws.receive_json()
+                    if msg.get("type") == "state":
+                        st_msg = msg
+                        break
+                assert st_msg is not None, "未收到 WS state 消息"
+                te = st_msg["data"].get("task_eval")
+                assert isinstance(te, dict) and te.get("has_task") is True
+                assert te.get("task_id") == "push_goal"
+
+                # 2) push_goal 热重置带 zone_jitter_xy 时必须递增 revision 并广播 scene_model
+                r_rst = client.post(
+                    "/api/task/reset",
+                    json={"seed": 11, "randomize": True, "zone_jitter_xy": 0.05},
+                )
+                assert r_rst.status_code == 200, r_rst.text
+                expected_zpos = r_rst.json()["result"]["scene"]["zones"][0]["pos"]
+
+                sm = None
+                for _ in range(40):
+                    msg = ws.receive_json()
+                    if msg.get("type") == "scene_model":
+                        sm = msg
+                        break
+                assert sm is not None, "热重置移动目标区后未收到 WS scene_model 广播"
+                assert int(sm["revision"]) > rev0
+                pushed_zpos = sm["data"]["scene"]["zones"][0]["pos"]
+                np.testing.assert_allclose(pushed_zpos[:2], expected_zpos[:2], atol=1e-6)
+    finally:
+        db.close()

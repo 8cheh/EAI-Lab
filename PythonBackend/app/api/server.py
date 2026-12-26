@@ -245,8 +245,12 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
         app.state.lab = lab
         app.state.hub = hub
 
-        # 引擎状态 → WebSocket
+        # 引擎状态 → WebSocket（附加实时 task_eval，保持与 REST /api/state 结构一致）
         def on_state(snap: dict[str, Any]) -> None:
+            try:
+                snap["task_eval"] = lab.evaluate_task(snap)
+            except Exception:
+                pass
             hub.broadcast({"type": "state", "v": SETTINGS.protocol_version,
                            "ts": time.time(), "data": snap}, droppable=True)
 
@@ -972,11 +976,15 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     def model_infer(request: Request, model_id: int, payload: dict = Body(default={})):
         try:
             raw_hz = payload.get("hz")
+            raw_reset = payload.get("reset_before")
+            raw_seed = payload.get("seed")
             return _ok(L(request).model_infer(
                 steps=int(payload.get("steps", 200)),
                 hz=float(raw_hz) if raw_hz is not None else None,
                 model_id=model_id,
                 record=bool(payload.get("record", True)),
+                reset_before=bool(raw_reset) if raw_reset is not None else None,
+                seed=int(raw_seed) if raw_seed is not None else None,
             ))
         except Exception as exc:
             return _err(exc)
@@ -1004,10 +1012,14 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     def model_infer_current(request: Request, payload: dict = Body(default={})):
         try:
             raw_hz = payload.get("hz")
+            raw_reset = payload.get("reset_before")
+            raw_seed = payload.get("seed")
             return _ok(L(request).model_infer(
                 steps=int(payload.get("steps", 200)),
                 hz=float(raw_hz) if raw_hz is not None else None,
                 record=bool(payload.get("record", True)),
+                reset_before=bool(raw_reset) if raw_reset is not None else None,
+                seed=int(raw_seed) if raw_seed is not None else None,
             ))
         except Exception as exc:
             return _err(exc)
@@ -1195,10 +1207,13 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
             episodes = int(payload.get("episodes", 10) or 10)
             raw_seed = payload.get("eval_seed")
             eval_seed = int(raw_seed) if raw_seed is not None else None
+            raw_task = payload.get("task")
+            task = str(raw_task) if raw_task else None
             return _ok(L(request).rl_infer(
                 int(model_id) if model_id is not None else None,
                 episodes,
                 eval_seed=eval_seed,
+                task=task,
             ))
         except Exception as exc:
             return _err(exc)
@@ -1207,17 +1222,21 @@ def create_app(lab: Laboratory | None = None) -> FastAPI:
     def rl_play(request: Request, payload: dict = Body(...)):
         try:
             model_id = payload.get("model_id")
-            steps = int(payload.get("steps", 500) or 500)
+            raw_steps = payload.get("steps")
+            steps = int(raw_steps) if raw_steps is not None else None
             record = bool(payload.get("record", True))
             raw_seed = payload.get("seed")
             seed = int(raw_seed) if raw_seed is not None else None
             realtime = bool(payload.get("realtime", True))
+            raw_task = payload.get("task")
+            task = str(raw_task) if raw_task else None
             return _ok(L(request).rl_play(
                 int(model_id) if model_id is not None else None,
                 steps,
                 record,
                 seed=seed,
                 realtime=realtime,
+                task=task,
             ))
         except Exception as exc:
             return _err(exc)

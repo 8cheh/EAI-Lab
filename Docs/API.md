@@ -51,8 +51,8 @@
 | type | 说明 |
 | --- | --- |
 | `hello` | 连接建立后立即发送：协议版本、`protocol_v2: true`、`scene_revision`、机器人元数据、DisplayModel v2、设置 |
-| `scene_model` | **v2 主动推送**：场景重建或切换机器人时立即广播 `{type:"scene_model", v:"2.0", revision, data:{robot,display,cameras,scene,scene_revision}}` |
-| `state` | 仿真状态快照（含 `scene_revision`、`server_ts`、`robot_profile`、`dof`、可选 `debug.contacts` 与 `debug_markers`） |
+| `scene_model` | **v2 主动推送**：场景重建、热更新目标区或切换机器人时立即广播 `{type:"scene_model", v:"2.0", revision, data:{robot,display,cameras,scene,scene_revision}}` |
+| `state` | 仿真状态快照（含 `scene_revision`、`server_ts`、`robot_profile`、`dof`、`task_eval`、可选 `debug.contacts` 与 `debug_markers`） |
 | `debug` | **v2 调试标记更新**：`{type:"debug", v:"2.0", data:{type:"debug", markers:{trajectory?, rl_target?}, ts}}` |
 | `settings` | **v2 设置变更广播**：`POST /api/settings` 后推送 `{low_end_mode, state_hz, vision_width, vision_height}` |
 | `subscribe_ack` | 对客户端 `subscribe` 订阅配置的确认回执 |
@@ -208,11 +208,11 @@
 | GET | `/api/rl/status` | `{state, update, total_updates, curve:[{update,mean_return,success_rate,actor_loss,value_loss}], episodes, steps, elapsed_s, model_path, eval}` |
 | POST | `/api/rl/stop` | 请求停止（当前 rollout 结束后停止） |
 | POST | `/api/rl/commit` | 把训练产出的 `.pt` 登记进模型库（`kind=rl`，记录 `action_mode / obs_version / action_repeat / eval_seed`），并写一条 `rl_reach` / `rl_push` Benchmark 记录（成功=eval 成功率 >50%）|
-| POST | `/api/rl/infer` | `{model_id?:int, episodes?:10, eval_seed?:int}` 加载已登记的 RL 模型，按检查点环境配置在 `RLEnv` 里真跑新回合评估（传 `eval_seed` 可确定性复测）；返回 `{model_id, model, task, action_mode, obs_version, eval_seed, eval:{success_rate, mean_return, mean_length, mean_final_distance_m, returns}}` |
-| POST | `/api/rl/play` | `{model_id?:int, steps?:500, record?:true, seed?:int, realtime?:true}` 把 RL 策略接到**实时** MuJoCo 仿真，同时支持 `reach`（TCP 误差 ≤20 mm）与 `push`（闭合指同步重置 + `ee_delta` 3 维雅可比 DLS / `joint_delta` 推物至目标区 ≤30 mm）；返回 `{model_id, model, task, action_mode, obs_version, success, final_distance_m, target, object_pos?, steps, elapsed_s, replay}` 并记回放 |
+| POST | `/api/rl/infer` | `{model_id?:int, task?:"reach"\|"push", episodes?:10, eval_seed?:int}` 加载已登记的 RL 模型（未传 `model_id` 时可按 `task` 选取该任务最新模型），按检查点环境配置在 `RLEnv` 里真跑新回合评估（传 `eval_seed` 可确定性复测）；返回 `{model_id, model, task, action_mode, obs_version, eval_seed, eval:{success_rate, mean_return, mean_length, mean_final_distance_m, returns}}` |
+| POST | `/api/rl/play` | `{model_id?:int, task?:"reach"\|"push", steps?:int, record?:true, seed?:int, realtime?:true}` 把 RL 策略接到**实时** MuJoCo 仿真，同时支持 `reach`（TCP 误差 ≤20 mm，未传 `steps` 默认 400）与 `push`（自动切 `push_goal`、闭合指同步重置、热更新目标区并推送 `scene_model`、`ee_delta` 3 维雅可比 DLS / `joint_delta` 推物至目标区 ≤30 mm，未传 `steps` 默认 120）；返回 `{model_id, model, task, action_mode, obs_version, success, final_distance_m, target, object_pos?, steps, elapsed_s, replay}` 并记回放 |
 | GET | `/api/models` | 模型列表 |
 | POST | `/api/models/{id}/load` | 加载 BC 模型（返回 `obs_dim / act_dim / obs_mode / action_mode / policy_hz`） |
-| POST | `/api/models/{id}/infer` | `{steps:200, hz?:10, record?:true}` 真实策略回合（在每个策略步的物理子步内线性插值执行器目标）；对声明式任务场景由 `TaskEvaluator` 严格判定 `success` 并返回 `eval_mode` 与 `task_eval` |
+| POST | `/api/models/{id}/infer` | `{steps:200, hz?:10, record?:true, reset_before?:bool, seed?:int}` 真实策略回合（在每个策略步的物理子步内线性插值执行器目标）；`reset_before` 省略时若任务已处于 `satisfied=True` 或物体掉落桌面则自动重置（返回 `auto_reset`），避免 0 位移假成功；对声明式任务场景由 `TaskEvaluator` 严格判定 `success` 并返回 `eval_mode` 与 `task_eval` |
 | POST | `/api/models/{id}/eval` | `{episodes?:10, eval_seed?:1000, randomize?:true, max_steps?:120, object_jitter_xy?, preset?}` 在固定未见种子集上运行多回合真实 MuJoCo 闭环评估并按 `TaskEvaluator` 统计任务完成率，返回 `{success_rate, successes, episodes, mean_steps, elapsed_s, per_episode}` |
 
 ### 3.9 回放

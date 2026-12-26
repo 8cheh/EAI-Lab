@@ -216,22 +216,35 @@ def test_lab_rl_push_and_reach_eval_seed_and_play(tmp_path: Path) -> None:
         assert inf1["eval_seed"] == 2025
         np.testing.assert_allclose(inf1["eval"]["returns"], inf2["eval"]["returns"], atol=1e-6)
 
-        # rl_play 支持 push 实时推物演示（无 unsupported 报错）
-        play_res = lab.rl_play(
-            model_id=push_model_id,
-            steps=20,
-            record=True,
-            seed=12,
-            realtime=False,
-        )
-        assert play_res["task"] == "push"
-        assert play_res["action_mode"] == "ee_delta"
-        assert play_res["steps"] >= 1
-        assert math.isfinite(float(play_res["final_distance_m"]))
-        assert "object_pos" in play_res and len(play_res["object_pos"]) == 3
-        assert play_res["replay"] is not None
+        # rl_play 支持从非 push_goal 场景（如 peg_insertion）自动切场景并热更新目标区 + 广播 scene_model
+        lab.load_preset("peg_insertion")
+        notified_revs: list[int] = []
+        lab.engine.add_scene_listener(notified_revs.append)
+        try:
+            rev_before = lab.engine.scene_revision
+            play_res = lab.rl_play(
+                model_id=push_model_id,
+                steps=None,
+                record=True,
+                seed=12,
+                realtime=False,
+            )
+            assert lab.scene.name == "push_goal"
+            assert play_res["task"] == "push"
+            assert play_res["action_mode"] == "ee_delta"
+            assert 1 <= play_res["steps"] <= 25  # steps=None 自动按 checkpoint max_episode_steps 封顶
+            assert math.isfinite(float(play_res["final_distance_m"]))
+            assert "object_pos" in play_res and len(play_res["object_pos"]) == 3
+            assert play_res["replay"] is not None
+            assert lab.engine.scene_revision > rev_before
+            assert len(notified_revs) >= 1
+            np.testing.assert_allclose(
+                lab.scene.zones[0].pos[:2], play_res["target"][:2], atol=1e-6
+            )
+        finally:
+            lab.engine.remove_scene_listener(notified_revs.append)
 
-        # 2) 同时验证 reach rl_play 保持可用
+        # 2) 同时验证 reach rl_play、按 task 过滤模型与连续无种子调用不撞同一目标
         lab.rl_start(
             task="reach",
             config={
@@ -250,16 +263,38 @@ def test_lab_rl_push_and_reach_eval_seed_and_play(tmp_path: Path) -> None:
         st_r = lab._rl.wait(timeout=120.0)
         assert st_r["state"] == "done", st_r["message"]
         reach_model_id = int(lab.rl_commit()["model_id"])
-        play_r = lab.rl_play(
+
+        # 最新模型是 reach，不传 model_id 但指定 task="push" 必须选中 push 模型而非 reach
+        inf_by_task_push = lab.rl_infer(model_id=None, episodes=2, eval_seed=2025, task="push")
+        assert inf_by_task_push["model_id"] == push_model_id
+        assert inf_by_task_push["task"] == "push"
+        inf_by_task_reach = lab.rl_infer(model_id=None, episodes=2, eval_seed=1025, task="reach")
+        assert inf_by_task_reach["model_id"] == reach_model_id
+        assert inf_by_task_reach["task"] == "reach"
+
+        # 连续两次无 seed 调用 rl_play("reach") 应采出不同目标，且目标距当前 TCP >= 0.08 m
+        tcp_before_1 = np.asarray(lab.engine.sim.snapshot()["tcp"]["pos"], dtype=np.float64)
+        play_r1 = lab.rl_play(
             model_id=reach_model_id,
             steps=20,
             record=False,
-            seed=7,
+            seed=None,
             realtime=False,
         )
-        assert play_r["task"] == "reach"
-        assert play_r["steps"] >= 1
-        assert math.isfinite(float(play_r["final_distance_m"]))
+        tcp_before_2 = np.asarray(lab.engine.sim.snapshot()["tcp"]["pos"], dtype=np.float64)
+        play_r2 = lab.rl_play(
+            model_id=reach_model_id,
+            steps=20,
+            record=False,
+            seed=None,
+            realtime=False,
+        )
+        assert play_r1["task"] == "reach" and play_r2["task"] == "reach"
+        assert play_r1["steps"] >= 1 and play_r2["steps"] >= 1
+        assert math.isfinite(float(play_r1["final_distance_m"]))
+        assert float(np.linalg.norm(np.asarray(play_r1["target"]) - tcp_before_1)) >= 0.08
+        assert float(np.linalg.norm(np.asarray(play_r2["target"]) - tcp_before_2)) >= 0.08
+        assert not np.allclose(play_r1["target"], play_r2["target"], atol=1e-6)
     finally:
         lab.shutdown()
         db.close()

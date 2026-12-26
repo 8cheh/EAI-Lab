@@ -145,6 +145,8 @@ func build(display: Dictionary, scene: Dictionary) -> void:
 	display_cameras = display.get("cameras", [])
 	var meshes_manifest: Dictionary = display.get("meshes", {})
 	var textures_manifest: Dictionary = display.get("textures", {})
+	var scene_zones_v = scene.get("zones", [])
+	var has_scene_zones: bool = typeof(scene_zones_v) == TYPE_ARRAY and not (scene_zones_v as Array).is_empty()
 
 	for spec_v in body_specs:
 		if typeof(spec_v) != TYPE_DICTIONARY:
@@ -152,6 +154,10 @@ func build(display: Dictionary, scene: Dictionary) -> void:
 		var spec: Dictionary = spec_v
 		var body_name := str(spec.get("name", ""))
 		if body_name == "":
+			continue
+		# 目标区由 _build_zones(scene) 统一渲染（无光照、防桌面 Z-fighting、随 scene_model 同步），
+		# 跳过 MuJoCo 导出的同名 zone_* 静态几何避免双层叠加发暗与闪烁。
+		if has_scene_zones and body_name.begins_with("zone_"):
 			continue
 		var node := Node3D.new()
 		node.name = body_name

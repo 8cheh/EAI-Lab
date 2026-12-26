@@ -7,6 +7,7 @@ const UiKit = preload("res://ui/ui_kit.gd")
 const ApiUtil = preload("res://ui/api_util.gd")
 const Chart = preload("res://ui/chart.gd")
 
+var demo_scroll: ScrollContainer
 var demo_box: VBoxContainer
 var demo_summary: Label
 var demo_checks: Dictionary = {}      # demo_id(int) -> CheckBox
@@ -110,22 +111,27 @@ func _build() -> void:
 			["越障搬运 (obstacle_pick_place)", "obstacle_pick_place"]]:
 		collect_task_opt.add_item(str(pair[0]))
 		collect_task_opt.set_item_metadata(collect_task_opt.item_count - 1, str(pair[1]))
-	collect_count_spin = UiKit.spin(12.0, 1.0, 60.0, 2.0, " 条")
+	collect_count_spin = UiKit.spin(32.0, 1.0, 60.0, 1.0, " 条")
 	collect_btn = UiKit.button("批量采专家示教", _collect_expert_demos, UiKit.ACCENT)
 	data_panel.add_child(UiKit.hbox([
 		UiKit.label("专家批量采集", 12, UiKit.TEXT_DIM), collect_task_opt,
 		collect_count_spin, collect_btn,
 	]))
+	demo_scroll = ScrollContainer.new()
+	demo_scroll.custom_minimum_size = Vector2(0, 64)
+	demo_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	demo_box = VBoxContainer.new()
+	demo_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	demo_box.add_theme_constant_override("separation", 2)
-	data_panel.add_child(demo_box)
+	demo_scroll.add_child(demo_box)
+	data_panel.add_child(demo_scroll)
 	root.add_child(UiKit.panel(data_panel))
 
 	# ---- 超参数
 	root.add_child(UiKit.section("超参数配置"))
 	var hp := VBoxContainer.new()
 	hp.add_theme_constant_override("separation", 4)
-	epochs_spin = UiKit.spin(60.0, 1.0, 500.0, 5.0, " 轮")
+	epochs_spin = UiKit.spin(60.0, 1.0, 500.0, 1.0, " 轮")
 	batch_spin = UiKit.spin(64.0, 8.0, 512.0, 8.0, "")
 	lr_edit = UiKit.line_edit("0.001", "0.001")
 	lr_edit.custom_minimum_size = Vector2(90, 28)
@@ -220,6 +226,7 @@ func _build() -> void:
 	rl_status = UiKit.label("RL 状态：空闲", 13, UiKit.TEXT_DIM)
 	rl_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	rl_metrics = UiKit.label("平均回报：—   成功率：—", 12, UiKit.TEXT_DIM)
+	rl_metrics.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	rl_panel.add_child(rl_status)
 	rl_panel.add_child(rl_metrics)
 	rl_chart = Chart.new()
@@ -255,13 +262,13 @@ func _build() -> void:
 	models_box = VBoxContainer.new()
 	models_box.add_theme_constant_override("separation", 2)
 	models_panel.add_child(models_box)
-	# 推理步数原本写死 200 步（约 20 s），验收/日常使用都嫌慢；改为可调，默认 30 步。
-	infer_steps = UiKit.spin(30.0, 5.0, 500.0, 5.0, " 步")
+	# BC v2 抓取放置完整回合通常需要 40~65 步 @ 10 Hz，默认 80 步（任务完成后后端会提前结束）。
+	infer_steps = UiKit.spin(80.0, 5.0, 500.0, 1.0, " 步")
 	var steps_row := HBoxContainer.new()
 	steps_row.add_theme_constant_override("separation", 8)
 	steps_row.add_child(UiKit.label("策略推理步数", 13, UiKit.TEXT_DIM))
 	steps_row.add_child(infer_steps)
-	steps_row.add_child(UiKit.label("10 Hz（30 步约 3 秒，步数越大越慢）", 11, UiKit.TEXT_DIM))
+	steps_row.add_child(UiKit.label("10 Hz（BC v2 推荐 60~80 步，任务完成后提前结束）", 11, UiKit.TEXT_DIM))
 	models_panel.add_child(steps_row)
 	infer_note = UiKit.label("", 12, UiKit.TEXT_DIM)
 	infer_note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
@@ -293,8 +300,12 @@ func _refresh_demos() -> void:
 		demo_box.remove_child(c)
 		c.queue_free()
 	if _demos.is_empty():
+		if demo_scroll != null:
+			demo_scroll.custom_minimum_size = Vector2(0, 40)
 		demo_box.add_child(UiKit.dim("没有示教数据：先到「示教系统」录制并保存一段示教。", 12))
 		return
+	if demo_scroll != null:
+		demo_scroll.custom_minimum_size = Vector2(0, clampi(_demos.size() * 26 + 8, 44, 168))
 	for item in _demos:
 		if typeof(item) != TYPE_DICTIONARY:
 			continue
@@ -584,8 +595,9 @@ func _refresh_models() -> void:
 		info_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		var meta_dict: Dictionary = m.get("meta", {}) if typeof(m.get("meta", null)) == TYPE_DICTIONARY else {}
 		var mode_suffix := ""
+		var rtask := ""
 		if is_rl:
-			var rtask := str(meta_dict.get("task", ""))
+			rtask = str(meta_dict.get("task", ""))
 			var ract := str(meta_dict.get("action_mode", ""))
 			if rtask != "":
 				mode_suffix = " · %s%s" % [rtask, ("/" + ract) if ract != "" else ""]
@@ -600,17 +612,34 @@ func _refresh_models() -> void:
 			ApiUtil.fmt_num(m.get("epochs", null), 0), mode_suffix], 12, UiKit.TEXT)
 		title_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		var head_row := UiKit.hbox([badge, title_label], 6)
-		var meta_label := UiKit.mono("train_loss=%s · val_loss=%s · %s" % [
-			ApiUtil.fmt_num(m.get("train_loss", null), 6),
-			ApiUtil.fmt_num(m.get("val_loss", null), 6),
-			ApiUtil.fmt_time(float(m.get("created_at", 0.0)))], 11, UiKit.TEXT_DIM)
+		var meta_text := ""
+		if is_rl:
+			var ev_dict: Dictionary = meta_dict.get("eval", {}) if typeof(meta_dict.get("eval", null)) == TYPE_DICTIONARY else {}
+			var sr_str := "—"
+			var ret_str := "—"
+			var dist_str := "—"
+			if not ev_dict.is_empty():
+				sr_str = "%.0f%%" % (float(ev_dict.get("success_rate", 0.0)) * 100.0)
+				ret_str = ApiUtil.fmt_num(ev_dict.get("mean_return", null), 2)
+				if ev_dict.has("mean_final_distance_m"):
+					dist_str = "%.1f mm" % (float(ev_dict.get("mean_final_distance_m", 0.0)) * 1000.0)
+			meta_text = "评估成功率=%s · 平均回报=%s · 误差=%s · %s" % [
+				sr_str, ret_str, dist_str,
+				ApiUtil.fmt_time(float(m.get("created_at", 0.0)))]
+		else:
+			meta_text = "train_loss=%s · val_loss=%s · %s" % [
+				ApiUtil.fmt_num(m.get("train_loss", null), 6),
+				ApiUtil.fmt_num(m.get("val_loss", null), 6),
+				ApiUtil.fmt_time(float(m.get("created_at", 0.0)))]
+		var meta_label := UiKit.mono(meta_text, 11, UiKit.TEXT_DIM)
 		meta_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 		info_box.add_child(head_row)
 		info_box.add_child(meta_label)
 		row.add_child(info_box)
 		if is_rl:
-			row.add_child(UiKit.button("评估 RL", func() -> void: _eval_rl(model_id), UiKit.ACCENT))
-			row.add_child(UiKit.button("实时演示", func() -> void: _play_rl(model_id), UiKit.ACCENT_GREEN))
+			var rl_task_cap := rtask
+			row.add_child(UiKit.button("评估 RL", func() -> void: _eval_rl(model_id, rl_task_cap), UiKit.ACCENT))
+			row.add_child(UiKit.button("实时演示", func() -> void: _play_rl(model_id, rl_task_cap), UiKit.ACCENT_GREEN))
 		else:
 			row.add_child(UiKit.button("加载模型", func() -> void: _load_model(model_id), UiKit.ACCENT))
 			row.add_child(UiKit.button("策略推理", func() -> void: _infer(model_id), UiKit.ACCENT_GREEN))
@@ -649,7 +678,7 @@ func _infer(model_id: int) -> void:
 		return
 	_inferring = true
 	_clear(model_result)
-	var steps := int(infer_steps.value) if infer_steps != null else 30
+	var steps := int(infer_steps.value) if infer_steps != null else 80
 	infer_note.text = "策略推理进行中：模型 #%d，%d 步 @ 10 Hz（真实 MuJoCo 步进）…" % [model_id, steps]
 	infer_note.add_theme_color_override("font_color", UiKit.WARN)
 	var r: Dictionary = await ApiUtil.post("/api/models/%d/infer" % model_id,
@@ -667,8 +696,9 @@ func _infer(model_id: int) -> void:
 	if eval_mode == "task_evaluator":
 		var te: Dictionary = res.get("task_eval", {}) if typeof(res.get("task_eval", null)) == TYPE_DICTIONARY else {}
 		var prog := int(round(float(te.get("progress", 0.0)) * 100.0))
-		infer_note.text = "策略推理完成（TaskEvaluator）：%s（进度 %d%%），共 %s 步，耗时 %s。" % [
-			"任务成功" if success else "未完成任务", prog,
+		var reset_tag := "（已自动重置任务）" if bool(res.get("auto_reset", false)) else ""
+		infer_note.text = "策略推理完成（TaskEvaluator）%s：%s（进度 %d%%），共 %s 步，耗时 %s。" % [
+			reset_tag, "任务成功" if success else "未完成任务", prog,
 			ApiUtil.fmt_num(res.get("steps", null), 0),
 			ApiUtil.fmt_duration(float(res.get("elapsed_s", 0.0)))]
 	else:
@@ -958,50 +988,55 @@ func _set_rl_action_busy(busy: bool) -> void:
 		rl_play_btn.disabled = busy
 
 
-func _eval_rl(model_id: int = -1) -> void:
+func _eval_rl(model_id: int = -1, model_task: String = "") -> void:
 	if rl_eval_btn != null and rl_eval_btn.disabled:
 		return
 	_set_rl_action_busy(true)
-	var eval_seed := 1000 + int(rl_seed.value) if rl_seed != null else 1000
-	rl_status.text = "RL 模型评估中（固定 eval_seed=%d）：在真实 MuJoCo 里跑 10 个新回合…" % eval_seed
+	var sel_task := model_task if model_task != "" else _rl_selected_task()
+	var seed_base := 2000 if sel_task == "push" else 1000
+	var eval_seed := seed_base + (int(rl_seed.value) if rl_seed != null else 0)
+	rl_status.text = "RL 模型评估中（%s · 固定 eval_seed=%d）：在真实 MuJoCo 里跑 10 个新回合…" % [sel_task, eval_seed]
 	var body := {"episodes": 10, "eval_seed": eval_seed}
 	if model_id > 0:
 		body["model_id"] = model_id
+	else:
+		body["task"] = sel_task
 	var r: Dictionary = await ApiUtil.post("/api/rl/infer", body, ApiUtil.LONG_TIMEOUT)
 	_set_rl_action_busy(false)
-	var err := ApiUtil.api_error(r)
-	if err != "":
-		rl_status.text = "RL 评估失败：%s" % err
+	if not bool(r.get("ok", false)):
+		rl_status.text = "RL 评估失败：%s" % ApiUtil.error_text(r)
 		return
-	var res: Dictionary = r.get("result", {})
-	var ev: Dictionary = res.get("eval", {})
+	var res := ApiUtil.result_of(r)
+	var ev: Dictionary = res.get("eval", {}) if typeof(res.get("eval", null)) == TYPE_DICTIONARY else {}
 	rl_metrics.text = "RL 模型 #%d（%s · %s）评估：成功率 %.0f%%（%d 回合，平均回报 %.2f，平均误差 %.1f mm，%.1f 步）" % [
-		int(res.get("model_id", 0)), str(res.get("model", "")), str(res.get("task", "reach")),
+		int(res.get("model_id", 0)), str(res.get("model", "")), str(res.get("task", sel_task)),
 		float(ev.get("success_rate", 0.0)) * 100.0, int(ev.get("episodes", 0)),
 		float(ev.get("mean_return", 0.0)), float(ev.get("mean_final_distance_m", 0.0)) * 1000.0,
 		float(ev.get("mean_length", 0.0))]
-	rl_status.text = "RL 评估完成（eval_seed=%d）。" % eval_seed
+	rl_status.text = "RL 评估完成（%s · eval_seed=%d）。" % [str(res.get("task", sel_task)), eval_seed]
 
 
-func _play_rl(model_id: int = -1) -> void:
+func _play_rl(model_id: int = -1, model_task: String = "") -> void:
 	if rl_play_btn != null and rl_play_btn.disabled:
 		return
 	_set_rl_action_busy(true)
-	rl_status.text = "RL 实机演示：策略正在实时控制机械臂执行任务（支持 reach / push，看左侧 3D 视图）…"
-	var body := {"steps": 500}
+	var sel_task := model_task if model_task != "" else _rl_selected_task()
+	rl_status.text = "RL 实机演示（%s）：策略正在实时控制机械臂执行任务（看左侧 3D 视图）…" % sel_task
+	var body := {}
 	if model_id > 0:
 		body["model_id"] = model_id
+	else:
+		body["task"] = sel_task
 	var r: Dictionary = await ApiUtil.post("/api/rl/play", body, ApiUtil.LONG_TIMEOUT)
 	_set_rl_action_busy(false)
-	var err := ApiUtil.api_error(r)
-	if err != "":
-		rl_status.text = "RL 实机演示失败：%s" % err
+	if not bool(r.get("ok", false)):
+		rl_status.text = "RL 实机演示失败：%s" % ApiUtil.error_text(r)
 		return
-	var res: Dictionary = r.get("result", {})
+	var res := ApiUtil.result_of(r)
 	var raw_replay = res.get("replay", {})
 	var replay: Dictionary = raw_replay if typeof(raw_replay) == TYPE_DICTIONARY else {}
 	var target: Array = res.get("target", [0, 0, 0])
-	var rtask := str(res.get("task", "reach"))
+	var rtask := str(res.get("task", sel_task))
 	var err_label := "物体距目标区" if rtask == "push" else "末端误差"
 	rl_metrics.text = "RL 实机演示（%s）：%s · %s %.1f mm · %d 步 · %.1f s · 目标(%.0f, %.0f, %.0f) mm · 回放 #%d" % [
 		rtask,

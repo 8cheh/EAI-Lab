@@ -355,3 +355,11 @@ cd PythonBackend
 - 更新 `GodotClient/render/scene_graph_renderer.gd`（多色目标区与标签着色）、`GodotClient/ui/scene_editor.gd`（声明式任务进度显示与按种子重置 `/api/task/reset`）、`GodotClient/tabs/train_tab.gd`（专家批量采集、BC v2 选项、`/api/models/{id}/eval` 多回合闭环评测与 RL `reach/push` 实机演示）。
 - 离线无头验证：`render_v2_smoke.tscn` 输出 `RENDER_V2_SMOKE integration=false failures=0`；`EAI_TAB_CYCLE=1` 11 页轮切退出码 `0`（0 条 `SCRIPT ERROR` / `Parse Error`）。
 - 在线集成无头验证（`main.py --port 8789 --scene sorting`）：`EAI_TAB_CYCLE=1` 11 页 `connected=true` 全程 0 报错；`EAI_RENDER_INTEGRATION=1` 输出 `RENDER_V2_SMOKE integration=true failures=0`。
+
+### 9.6 实机手动测试核查与 10 项联调缺陷修复回归
+
+针对用户真实运行前后端联调发现的 10 项问题（P0×2、P1×4、P2×4）完成定向修复并补充回归测试：
+- **P0 修复**：修复 `Laboratory.rl_play("push")` 调用不存在方法 `self.load_scene` 的 500 崩溃（改为 `self.load_preset("push_goal")`）；修复 `GodotClient/tabs/train_tab.gd` 中 `_eval_rl` / `_play_rl` 误用 `r.get("result", {})` 解包 `ApiUtil.post` 导致结果恒显示 `0% / 0 步` 的问题（改为 `not bool(r.get("ok", false))` + `ApiUtil.result_of(r)`）。
+- **P1 修复**：`model_infer` 在任务已处于 `satisfied=True` 或物体掉落时自动重置（避免刚跑完评测/示教后 5 步 0 位移假成功），默认步数调至 80 步；WS `state` 实时附带 `task_eval`；`reset_task` 热更新目标区与 `rl_play("push")` 随机目标区后递增 `scene_revision` 并推送 `scene_model`；`scene_graph_renderer.gd` 跳过与 `scene.zones` 重叠的 `zone_*` 静态体消除双层渲染发暗/闪烁。
+- **P2 修复**：`train_tab.gd` 修正 `collect_count_spin`（默认 32、步进 1）与 `epochs_spin`（步进 1）量化偏移、示教列表改用限高滚动容器、RL 模型卡改显示评估成功率/回报/误差、顶部 RL 按钮按所选任务筛选最新模型并按任务选 `eval_seed` 与默认步数上限；`rl_play("reach")` 改用纳秒级种子、要求目标距当前 TCP ≥ 0.10 m 并在实时模式下短暂保留目标球；`data_tab.gd` 对嵌套 `metrics.task_eval` 格式化摘要并开启自动换行。
+- **复测结果**：全量 `pytest tests -q` **183 passed, 0 failed in 81.87s**（覆盖全部新增回归）；Godot 离线/在线 `render_v2_smoke.tscn` 均为 `failures=0`（含 `zone_0` 去重断言），在线 `EAI_TAB_CYCLE=1` 11 页轮切 `connected=true` 全程 0 脚本错误。

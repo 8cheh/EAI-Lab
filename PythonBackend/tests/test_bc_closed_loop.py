@@ -228,5 +228,28 @@ def test_bc_v2_rest_endpoints(tmp_path: Path) -> None:
             assert ev["episodes"] == 2
             assert len(ev["per_episode"]) == 2
             assert 0.0 <= float(ev["success_rate"]) <= 1.0
+
+            # 若场景处于“物体已在目标区内（satisfied=True）”状态，直接调 /infer 必须自动重置，不能 5 步 0 位移假成功
+            obj0 = lab.scene.objects[0]
+            z0 = lab.scene.zones[0]
+            lab.engine.sim.set_object_pose(obj0.object_id, (z0.pos[0], z0.pos[1], obj0.half_height()))
+            assert lab.evaluate_task()["satisfied"] is True
+            r_inf = client.post(
+                f"/api/models/{mid}/infer",
+                json={"steps": 12, "hz": 20.0, "record": False},
+            )
+            assert r_inf.status_code == 200, r_inf.text
+            inf = r_inf.json()["result"]
+            assert inf["auto_reset"] is True
+            assert inf["steps"] == 12
+
+            # 显式 reset_before=False 时不自动重置
+            lab.engine.sim.set_object_pose(obj0.object_id, (z0.pos[0], z0.pos[1], obj0.half_height()))
+            r_no_reset = client.post(
+                f"/api/models/{mid}/infer",
+                json={"steps": 12, "hz": 20.0, "record": False, "reset_before": False},
+            )
+            assert r_no_reset.status_code == 200, r_no_reset.text
+            assert r_no_reset.json()["result"]["auto_reset"] is False
     finally:
         db.close()
