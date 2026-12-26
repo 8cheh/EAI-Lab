@@ -480,7 +480,8 @@ func _build_zones(scene: Dictionary) -> void:
 		cyl.radial_segments = 24
 		mi.mesh = cyl
 		var mat := StandardMaterial3D.new()
-		mat.albedo_color = Color(0.15, 0.8, 0.35, 0.35)
+		var zc := _color_of(str(zone.get("color", "green")))
+		mat.albedo_color = Color(zc.r, zc.g, zc.b, 0.35)
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 		mi.material_override = mat
@@ -521,12 +522,13 @@ func _build_labels(scene: Dictionary) -> void:
 		var zone: Dictionary = zone_v
 		var pos: Array = zone.get("pos", [0.0, 0.0, 0.0])
 		var lab := Label3D.new()
-		lab.text = "目标区"
+		var z_label := str(zone.get("label", "")).strip_edges()
+		lab.text = z_label if z_label != "" else "目标区"
 		lab.font_size = 18
 		lab.pixel_size = 0.0007
 		lab.outline_size = 4
 		lab.outline_modulate = Color(0.04, 0.06, 0.08, 0.9)
-		lab.modulate = Color(0.35, 0.95, 0.55)
+		lab.modulate = _color_of(str(zone.get("color", "green")))
 		lab.billboard = BaseMaterial3D.BILLBOARD_ENABLED
 		lab.position = Coord.mj_pos_to_godot([float(pos[0]), float(pos[1]), float(pos[2]) + 0.03])
 		lab.visible = show_labels
@@ -603,4 +605,5 @@ static func _color_of(color_key: String) -> Color:
 		"orange": return Color(0.98, 0.55, 0.20)
 		"purple": return Color(0.72, 0.40, 0.98)
 		"cyan": return Color(0.25, 0.85, 0.90)
+		"gray": return Color(0.62, 0.65, 0.70)
 		_: return Color(0.85, 0.87, 0.90)

@@ -203,13 +203,13 @@ set PYTHONPATH=PythonBackend
 ## 6. 已知未通过 / 未验证
 
 1. ~~**连续堆叠 `stack3` 未通过**~~ **已修复并通过**：根因是堆叠区筛选条件 `z > 0.02` 把底层立方体（中心 0.016 m）排除，导致第二/三块按"地面"高度放置；改为 `z > 0.008` 后三层一次成功（15.9/47.9/79.9 mm）。
-2. **行为克隆闭环完不成任务**：8 epoch、单条示教的策略能让机械臂真实运动（关节最大变化 0.534 rad），但典型回合物体位移为 0；`first_model_inference` 是 GUI 验收中一次 60 步推理把蓝圆柱推离 3005 mm 后按"位移 > 3 cm"规则授予的——**该判定只说明物体被扰动，不等于抓取/放置任务完成**（判定规则偏宽松，后续应改为任务级成功判定）。根因：① 示教中 `|action_q − q|` 均值仅 0.0019 rad，动作标签≈同刻执行器目标，BC 易学成"跟随当前状态"；② 13 维观测不含物体/目标位置，无法闭环纠错；③ 单 episode 顺序切分，验证集是尾段；④ 示教 71.6% 帧准静止。后续应改为多示教、观测加入物体位姿、动作定义为"下一周期目标/增量"并参数化动作保持时长。
+2. ~~**行为克隆闭环完不成任务**~~ **已在 M3（BC v2）修复并实测达标**：新增 32 维 `task_state`（相对几何 + 6D 姿态 + 触觉）、前瞻 `delta_q`（以 `action_q[t+k] - q[t]` 为监督目标）、按回合切分、批量专家采集、`TaskEvaluator` 严格判定与闭环执行子步线性插值，未见随机种子闭环成功率实测 **20/20（100%）**，见第 9 节。
 3. **视觉不检测灰色物体**（灰色被作为背景排除）。
 4. **视觉坐标是可见表面点**（非几何中心），抓取高度用模型尺寸补偿。
 5. **Unity 客户端未交付**（本机无 Unity 与许可证，见 README）。
 6. **未生成独立 exe**（Godot 导出模板 1.2 GB 未下载；`export_presets.cfg` + `build_export.bat` 已备好，导出流程未验证）。
 7. **脚本执行不是安全沙箱**（独立子进程，但以当前用户权限运行）。
-8. **强化学习 reach 已收敛，push 仍未验证**：PPO 600 updates（400 步回合、2 cm 阈值）的 reach 确定性 eval **10/10 成功**；早期 300 updates/200 步/1.5 cm 配置 eval 0% 的记录保留为对照。push 任务、域随机化与更难的抓取类 RL 尚未训练。
+8. ~~**强化学习 reach 已收敛，push 仍未验证**~~ **已在 M4A 修复并完成双固定种子复测**：PPO 补齐超时截断自举（`terminated` vs `truncated`）、`RunningMeanStd` 在线观测归一化与固定 `eval_seed` 确定性评估，并重构 `push` 环境（闭合指同步重置、25 维相对几何观测、桌面 Z 带 `[46, 105]` mm 贴面背后推点 3D 塑形与 3 维 `ee_delta` 雅可比 DLS 控制）；固定双种子实测 `reach` **100% / 100%**、`push` **85% / 80%**，且 `/api/rl/play` 连续 `push` 5/5、`reach` 5/5 全部通过，见第 9 节。更难的抓取类 RL 与域随机化仍未做。
 9. **仅 Windows 实测**。
 10. **训练状态不会自动 commit**：`/api/training/status` 只读，必须由前端/脚本在 `done` 后显式调用 `/api/training/commit`（设计选择，避免隐式写库）。
 11. **多示教分组切分、训练中断链路、commit 幂等性**未做专项验证；推理成功率统计（多回合）未做。
@@ -296,3 +296,62 @@ set PYTHONPATH=PythonBackend
 ### 8.3 回归
 
 `pytest tests` 全量：**108 passed**（`tests/test_robustness.py` 16 项覆盖 R1–R7 与 WS 二进制/畸形消息；`tests/test_gray_vision.py` 3 项覆盖灰色物体检测/无彩色误检/真实抓取）。
+
+---
+
+## 9. M1–M4 改进里程碑实测记录（2026-12-26）
+
+- 运行环境：Windows / Python 3.13.16 / MuJoCo 4.0.1 / PyTorch CPU（2 线程）/ Godot 4.7.2.stable
+
+### 9.1 全量自动化测试
+
+```powershell
+cd PythonBackend
+.\.venv\Scripts\python.exe -m pytest tests -q
+```
+
+- 结果：**182 passed, 0 failed in 86.89s**（在既有测试基础上新增 `test_task_scenes.py` 10 项、`test_bc_closed_loop.py` 4 项、`test_rl_reproducible.py` 4 项，全部通过）。
+
+### 9.2 M1 & M2：声明式任务引擎、避障规划、多视角防遮挡与 5 个物理 Benchmark
+
+新增声明式任务引擎（`app/tasks/task_spec.py`：`TaskSpec` / `EpisodeTracker` / `TaskEvaluator` / `materialize_scene`）、静态工装障碍（`FixtureSpec` 与机械臂-障碍物碰撞分类）、Bi-RRT-Connect 避障规划（`/api/plan/collision_free`）、多视角防遮挡检测（`/api/vision/detect_multiview`）与 5 个新预设场景，实测 5 个新增物理 Benchmark **5/5 全部通过**：
+
+| Benchmark 任务 | 场景预设 | 实测结果 | 关键物理指标 |
+| --- | --- | --- | --- |
+| `occluded_grasp` | `clutter_occluded` | ✅ 通过 | 多视角防遮挡定位与抓取，误差 **3.7 mm**，障碍碰撞 **0** |
+| `obstacle_pick_place` | `obstacle_transport` | ✅ 通过 | 越障搬运放置误差 **6.0 mm**，障碍碰撞 **0** |
+| `color_sorting` | `sorting` | ✅ 通过 | 四色目标区分类 **4/4**，障碍碰撞 **0** |
+| `peg_insertion` | `peg_insertion` | ✅ 通过 | XY 误差 **4.5 mm**，轴线倾角 **0.0°** |
+| `push_goal` | `push_goal` | ✅ 通过 | 推至目标区误差 **14.3 mm**，物体峰值高度 **20.3 mm**（全程未抬离桌面） |
+
+### 9.3 M3：BC v2 真实 MuJoCo 闭环验证
+
+- **批量专家示教采集**（`app/learning/demo_collector.py`，经 `TaskEvaluator` 严格检验）：`pick_place` **40/40（100%，4.55 s）**、`push_goal` **5/5（100%，0.74 s）**、`obstacle_pick_place` **5/5（100%，0.74 s）**。
+- **BC v2 闭环评测**（40 条随机化示教 `seeds 0..39` 训练 80 epochs，未见测试种子 `200..219` 共 20 回合，子步线性插值 + `TaskEvaluator` 严格判定）：
+  - 10 Hz `RECOMMENDED_BC_CONFIG`（CPU 训练 11.1 s）：**20/20（100%）**，平均 **31.9 步**，落位误差 **1.1–23.4 mm**（中位约 5.5 mm，阈值 45 mm）。
+  - 20 Hz `stride=1`（CPU 训练 18.3 s）：**20/20（100%）**，平均 **60.25 步**。
+- 回归测试：`pytest tests/test_bc_closed_loop.py -v` **4/4 passed**（16.92 s），覆盖 32/38 维对齐、按回合切分、3 任务批量采集、32 条示教现训并在 10 个未见种子上达标（≥70%）及 REST 全链路。
+
+### 9.4 M4A：PPO `reach` & `push` 固定双种子实训复测与 `rl_play`
+
+- 底层修复：GAE 严格区分 `terminated` 与 `truncated`（超时截断按真实末态自举且不跨回合泄漏优势）、`RunningMeanStd` 在线观测归一化及 v2 检查点序列化、固定 `eval_seed` 逐回合确定性评估。
+- `push` 环境重构：闭合指同步重置（`qpos/qvel/ctrl` + `mj_forward`）、v2 25 维相对几何观测（含 `p_behind - tcp`、单位推向与前后投影）、桌面 Z 带 `[46, 105]` mm 贴面背后推点（`32 mm`）3D 势能塑形 + 防悬停惩罚、`action_mode="ee_delta"`（3 维 TCP 增量经 6D 雅可比 DLS 映射到真实 `data.ctrl[:6]`）。
+- **固定双种子 CPU 实测（每种子按固定 `eval_seed` 评估 20 个未见回合，并校验 `load_policy` 重载结果一致）**：
+
+| 任务 | 训练配置 | 训练种子 | 训练耗时 (CPU) | 固定 `eval_seed` 成功率 (20 回合) | 重载复测成功率 | 平均终末误差 | 平均回合步数 | 验收目标 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `reach` | `RECOMMENDED_CONFIGS["reach"]`（300 updates, `joint_delta`, `v2`, `obs_rms`） | `seed=0` | 88.8 s | **100.0%（20/20）** | **100.0%** | 17.5 mm | 32.6 | ≥ 90% ✅ |
+| `reach` | 同上 | `seed=1` | 83.4 s | **100.0%（20/20）** | **100.0%** | 17.1 mm | 33.2 | ≥ 90% ✅ |
+| `push` | `RECOMMENDED_CONFIGS["push"]`（250 updates, `ee_delta`, `v2`, `behind_3d`, `obs_rms`） | `seed=0` | 198.5 s | **85.0%（17/20）** | **85.0%** | 34.1 mm | 50.1 | ≥ 75% ✅ |
+| `push` | 同上 | `seed=1` | 190.4 s | **80.0%（16/20）** | **80.0%** | 46.9 mm | 39.0 | ≥ 75% ✅ |
+
+- **实时仿真演示（`Laboratory.rl_play`，同一实例内先跑 `push` 5 回合紧接跑 `reach` 5 回合）**：
+  - `push`（`seeds 2000..2004`）：**5/5（100%）**，物体距目标区 **10.7–29.3 mm**（18–45 步）；
+  - `reach`（`seeds 1000..1004`）：**5/5（100%）**，末端误差 **16.7–19.2 mm**（6–35 步，含夹爪张开同步修复）。
+- 回归测试：`pytest tests/test_rl_reproducible.py -v` **4/4 passed**（5.37 s）。
+
+### 9.5 M4B：Godot 客户端联动与无头验收
+
+- 更新 `GodotClient/render/scene_graph_renderer.gd`（多色目标区与标签着色）、`GodotClient/ui/scene_editor.gd`（声明式任务进度显示与按种子重置 `/api/task/reset`）、`GodotClient/tabs/train_tab.gd`（专家批量采集、BC v2 选项、`/api/models/{id}/eval` 多回合闭环评测与 RL `reach/push` 实机演示）。
+- 离线无头验证：`render_v2_smoke.tscn` 输出 `RENDER_V2_SMOKE integration=false failures=0`；`EAI_TAB_CYCLE=1` 11 页轮切退出码 `0`（0 条 `SCRIPT ERROR` / `Parse Error`）。
+- 在线集成无头验证（`main.py --port 8789 --scene sorting`）：`EAI_TAB_CYCLE=1` 11 页 `connected=true` 全程 0 报错；`EAI_RENDER_INTEGRATION=1` 输出 `RENDER_V2_SMOKE integration=true failures=0`。

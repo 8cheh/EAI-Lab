@@ -24,6 +24,9 @@ const DEFAULT_Y_MM := 100.0
 
 var preset_opt: OptionButton
 var scene_label: Label
+var task_label: Label
+var seed_spin: SpinBox
+var randomize_check: CheckBox
 var rows_grid: GridContainer
 var sel_label: Label
 var move_x: LineEdit
@@ -40,6 +43,8 @@ var _scene_name := ""
 var _sel_id := ""
 var _busy := false
 var _status_error := false
+var _last_task_text := ""
+var _task_meta: Dictionary = {}
 
 
 func _ready() -> void:
@@ -47,6 +52,7 @@ func _ready() -> void:
 	_rebuild_rows()
 	Api.connection_changed.connect(_on_connection)
 	AppState.scene_changed.connect(_on_external_scene_changed)
+	AppState.state_changed.connect(_on_external_state_changed)
 	AppState.object_selected.connect(_on_external_object_selected)
 	await _load_presets()
 	await _refresh_scene(false)
@@ -55,6 +61,14 @@ func _ready() -> void:
 func _on_external_scene_changed(sc: Dictionary) -> void:
 	if not sc.is_empty() and not _busy:
 		_apply_scene(sc)
+
+
+func _on_external_state_changed(st: Dictionary) -> void:
+	if st.is_empty() or task_label == null:
+		return
+	var ev_v = st.get("task_eval", null)
+	if typeof(ev_v) == TYPE_DICTIONARY and not (ev_v as Dictionary).is_empty():
+		_update_task_label(ev_v as Dictionary)
 
 
 func _on_external_object_selected(oid: String) -> void:
@@ -95,6 +109,22 @@ func _build() -> void:
 	scene_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	scene_label.custom_minimum_size = Vector2(0, 18)
 	body.add_child(scene_label)
+
+	# ---- 声明式任务状态与按种子重置（/api/task/reset）
+	task_label = UiKit.label("任务目标：—", 12, UiKit.TEXT_DIM)
+	task_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	task_label.custom_minimum_size = Vector2(0, 18)
+	body.add_child(task_label)
+	seed_spin = UiKit.spin(0.0, 0.0, 99999.0, 1.0, "")
+	seed_spin.custom_minimum_size = Vector2(78, 26)
+	randomize_check = CheckBox.new()
+	randomize_check.text = "随机扰动"
+	randomize_check.button_pressed = true
+	body.add_child(UiKit.hbox([
+		UiKit.label("任务种子", 11, UiKit.TEXT_DIM), seed_spin,
+		randomize_check,
+		UiKit.button("按种子重置任务", _on_reset_task, UiKit.ACCENT),
+	]))
 
 	# ---- 物体列表（表头 + 数据行用同宽列，保证对齐）
 	body.add_child(UiKit.label("物体列表（点击行尾「选中」后可移动/删除）", 12, UiKit.TEXT_DIM))
@@ -212,6 +242,34 @@ func _on_apply_preset() -> void:
 	_apply_scene(ApiUtil.result_of(r))
 	_set_status("已应用场景预设「%s」：%d 个物体。3D 视图会随 state.bodies 自动重建。" %
 		[name, _objects.size()], UiKit.ACCENT_GREEN)
+
+
+func _on_reset_task() -> void:
+	if _busy:
+		return
+	var seed_val := int(seed_spin.value) if seed_spin != null else 0
+	var do_rand := randomize_check.button_pressed if randomize_check != null else true
+	_busy = true
+	_set_status("正在按种子 %d 重置当前任务（随机扰动=%s）…" % [
+		seed_val, "开" if do_rand else "关"], UiKit.WARN)
+	var r: Dictionary = await ApiUtil.post("/api/task/reset", {
+		"seed": seed_val,
+		"randomize": do_rand,
+	})
+	_busy = false
+	if not bool(r.get("ok", false)):
+		_set_status("任务重置失败：%s" % ApiUtil.error_text(r), UiKit.ERROR)
+		return
+	var res := ApiUtil.result_of(r)
+	var sc_v = res.get("scene", null)
+	if typeof(sc_v) == TYPE_DICTIONARY and not (sc_v as Dictionary).is_empty():
+		_apply_scene(sc_v as Dictionary)
+	var task_v = res.get("task", null)
+	if typeof(task_v) == TYPE_DICTIONARY:
+		var ev_v = (task_v as Dictionary).get("eval", null)
+		if typeof(ev_v) == TYPE_DICTIONARY and not (ev_v as Dictionary).is_empty():
+			_update_task_label(ev_v as Dictionary)
+	_set_status("任务已按种子 %d 重置（场景 %s）。" % [seed_val, _scene_name], UiKit.ACCENT_GREEN)
 
 
 func _on_add_object() -> void:
@@ -361,8 +419,49 @@ func _update_scene_label(scene: Dictionary) -> void:
 	var zones_v = scene.get("zones", null)
 	var zones: Array = zones_v if typeof(zones_v) == TYPE_ARRAY else []
 	var zone_txt := "" if zones.is_empty() else " · 目标区 %d" % zones.size()
-	scene_label.text = "当前场景：%s%s%s · 物体 %d 个" % [
-		_scene_name if _scene_name != "" else "未命名", size_txt, zone_txt, _objects.size()]
+	var fix_v = scene.get("fixtures", null)
+	var fixtures: Array = fix_v if typeof(fix_v) == TYPE_ARRAY else []
+	var fix_txt := "" if fixtures.is_empty() else " · 障碍 %d" % fixtures.size()
+	scene_label.text = "当前场景：%s%s%s%s · 物体 %d 个" % [
+		_scene_name if _scene_name != "" else "未命名", size_txt, zone_txt, fix_txt, _objects.size()]
+	var task_v = scene.get("task", null)
+	_task_meta = task_v if typeof(task_v) == TYPE_DICTIONARY else {}
+	var live_ev = AppState.state.get("task_eval", null)
+	if typeof(live_ev) == TYPE_DICTIONARY and not (live_ev as Dictionary).is_empty():
+		_update_task_label(live_ev as Dictionary)
+	else:
+		_update_task_label({})
+
+
+func _update_task_label(ev: Dictionary) -> void:
+	if task_label == null:
+		return
+	var title := str(_task_meta.get("title", ev.get("title", "")))
+	var txt := ""
+	var col := UiKit.TEXT_DIM
+	if ev.is_empty() or not bool(ev.get("has_task", title != "")):
+		if title == "":
+			txt = "任务目标：无声明式任务（自由场景）"
+		else:
+			txt = "任务目标：%s（待评估）" % title
+	else:
+		var prog := int(round(float(ev.get("progress", 0.0)) * 100.0))
+		var ok := bool(ev.get("satisfied", ev.get("success", false)))
+		var state_txt := "已完成" if ok else "进行中"
+		txt = "任务目标：%s · %s（%d%%）" % [
+			title if title != "" else str(ev.get("task_id", "任务")), state_txt, prog]
+		var preds = ev.get("predicates", [])
+		if typeof(preds) == TYPE_ARRAY and not (preds as Array).is_empty():
+			var first_p = (preds as Array)[0]
+			if typeof(first_p) == TYPE_DICTIONARY:
+				var det := str((first_p as Dictionary).get("detail", ""))
+				if det != "":
+					txt += " — " + det
+		col = UiKit.ACCENT_GREEN if ok else UiKit.ACCENT
+	if txt != _last_task_text:
+		_last_task_text = txt
+		task_label.text = txt
+		task_label.add_theme_color_override("font_color", col)
 
 
 func _sync_preset_selection() -> void:

@@ -138,18 +138,22 @@
 | POST | `/api/kinematics/fk` | `{q?}` | 返回 pos/quat/euler/manipulability/condition |
 | POST | `/api/kinematics/ik` | `{position, euler?, quat?, seed?}` | 阻尼最小二乘；失败返回 `ik_failed` 且带 `reachable/singular/message` |
 | POST | `/api/plan/joint` | `{q, speed}` | 五次多项式轨迹摘要（附降采样 `tcp_path` ≤64 点供 3D 预览） |
-| POST | `/api/plan/cartesian` | `{position, euler?, speed}` | 逐点 IK 的笛卡尔轨迹摘要（附 `tcp_path`） |
+| POST | `/api/plan/cartesian` | `{position, euler?, speed, check_obstacles?}` | 逐点 IK 的笛卡尔轨迹摘要（附 `tcp_path`；默认拒绝穿透静态工装障碍的直线轨迹） |
+| POST | `/api/plan/collision_free` | `{q?\|position?, euler?, quat?, speed?, seed?, max_iters?, include_objects?}` | Bi-RRT-Connect 关节空间避障规划 + 路径捷径平滑（真实 MuJoCo 碰撞检测） |
 | POST | `/api/plan/execute` | `{}` | 执行最近一次规划的完整轨迹 |
 
-### 3.5 场景
+### 3.5 场景与任务引擎
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/scene` | 当前场景（物体与目标区） |
-| GET | `/api/scene/presets` | 预设列表 |
-| POST | `/api/scene/preset` | `{name:"basic"|"pick_place"|"stacking"|"vision"|"random_7"}` |
+| GET | `/api/scene` | 当前场景（物体、目标区 `zones` 含多色与标签、静态障碍 `fixtures`、声明式任务 `task`） |
+| GET | `/api/scene/presets` | 预设名称列表（默认字符串数组，兼容旧前端）；传 `?details=true` 返回含中文标题与挑战说明的对象数组 |
+| POST | `/api/scene/preset` | `{name:"basic"\|"pick_place"\|"stacking"\|"vision"\|"clutter_occluded"\|"obstacle_transport"\|"sorting"\|"peg_insertion"\|"push_goal"\|"random_7"}` |
 | POST | `/api/scene` | 直接提交完整场景 JSON |
-| POST | `/api/scene/object` | `{op:"add"|"remove"|"move", ...}` |
+| POST | `/api/scene/object` | `{op:"add"\|"remove"\|"move", ...}` |
+| GET | `/api/task/status` | 当前场景声明式任务（`TaskSpec`）与实时 `TaskEvaluator` 判定结果（`satisfied / progress / predicates / metrics`）及回合追踪统计 |
+| POST | `/api/task/spec` | `{task:{...}}` 覆盖或设置当前场景的声明式任务规格（校验 7 种原子谓词） |
+| POST | `/api/task/reset` | `{seed?:int, randomize?:bool, object_jitter_xy?:float, zone_jitter_xy?:float}` 按固定种子与随机扰动重建/热重置场景与任务追踪器 |
 
 ### 3.6 视觉
 
@@ -157,7 +161,8 @@
 | --- | --- | --- |
 | GET | `/api/vision/capture?camera=top_cam&width=320&height=240&detect=true` | 真实 RGB-D 渲染 + 检测；`rgb_png_b64`、`depth_png_b64`、`detections` |
 | GET | `/api/vision/detect?color=red&shape=cube` | 仅返回检测结果 |
-| POST | `/api/vision/pick` | `{color, shape, approach_h, camera}` 视觉引导抓取 |
+| GET | `/api/vision/detect_multiview?color=red&shape=cube&cameras=top_cam,side_cam,wrist_cam&allow_active_scan=false` | 多视角防遮挡融合检测（俯视遮挡时自动融合侧视/腕部视角并做斜视半宽补偿） |
+| POST | `/api/vision/pick` | `{color, shape, approach_h, camera, multiview?, avoid_obstacles?}` 视觉引导抓取（可选多视角防遮挡与 Bi-RRT 避障接近） |
 | POST | `/api/vision/servo` | `{color, shape, iterations, tolerance}` 简单视觉伺服：先抬到 0.20 m 安全高度做 xy 闭环，相机按 `top_cam → side_cam → wrist_cam` 自动回退；返回 `converged / lost_target / history[{iteration,error_m,camera}] / final_error_m / camera_used`；已推进若干轮后丢失目标会返回部分结果而不是 400 |
 | GET | `/api/vision/stream?camera=wrist_cam&width=320&height=240&mode=jpeg&channel=rgb&quality=80` | 低延迟实时相机画面流；默认单帧 `image/jpeg`（支持 `channel=rgb\|depth`），`mode=mjpeg` 时以 `multipart/x-mixed-replace` 持续推送 |
 | GET | `/api/vision/segmentation?camera=top_cam&include_image=true` | 返回 MuJoCo 实例分割掩膜与可见实体清单（按 `geom` id/name/role 统计像素面积） |
@@ -182,15 +187,16 @@
 | GET | `/api/demos/status` | 录制状态 |
 | GET | `/api/demos` | 示教列表（含帧数、时长、文件路径） |
 | DELETE | `/api/demos/{id}` | 删除示教与文件 |
+| POST | `/api/demos/collect_batch` | `{task:"pick_place"\|"push_goal"\|"obstacle_pick_place", n_episodes?:20, base_seed?:0, randomize?:true, object_jitter_xy?, zone_jitter_xy?}` 离线 MuJoCo 批量专家示教采集（经 `TaskEvaluator` 严格验证后入库） |
 
 ### 3.8 训练与模型
 
 | 方法 | 路径 | 参数 |
 | --- | --- | --- |
-| POST | `/api/training/start` | `{demo_ids:[1,2], config:{epochs,batch_size,lr,val_ratio,hidden}}` |
+| POST | `/api/training/start` | `{demo_ids:[1,2], config:{epochs,batch_size,lr,val_ratio,hidden,obs_mode?,action_mode?,lookahead_steps?,stride?,filter_idle?,normalize_actions?,use_layernorm?,obs_noise_std?}}`；默认对含任务上下文的示教启用 BC v2（`task_state` 32 维 + 前瞻 `delta_q` + 按回合切分） |
 | GET | `/api/training/status` | 实时状态：`{state,epoch,epochs,train_loss,val_loss,curve,...}` |
 | POST | `/api/training/stop` | 停止训练：等待线程收尾（≤3 s）后返回终态 `stopped`，并写入 `training_runs`（status=stopped、ended_at）|
-| POST | `/api/training/commit` | 训练结束后写入模型库与训练记录 |
+| POST | `/api/training/commit` | 训练结束后写入模型库与训练记录（含 `obs_mode / action_mode / policy_hz / split_info / best_val_loss`） |
 | GET | `/api/training/runs` | 历史训练（含曲线） |
 
 ### 强化学习（PPO）
@@ -198,15 +204,16 @@
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/rl/tasks` | 可用 RL 任务：`reach` / `push`（含中文说明） |
-| POST | `/api/rl/start` | `{task:"reach", seed:0, config:{total_updates:40, steps_per_update:1024}}` 启动后台 PPO 训练 |
+| POST | `/api/rl/start` | `{task:"reach"\|"push", seed:0, config:{total_updates?, steps_per_update?, normalize_obs?, eval_seed?, env?:{action_mode?, obs_version?, action_repeat?, push_shaping_mode?, ...}}}` 启动后台 PPO 训练（按任务自动继承 `RECOMMENDED_CONFIGS[task]`；内含超时截断自举与在线 `RunningMeanStd` 观测归一化） |
 | GET | `/api/rl/status` | `{state, update, total_updates, curve:[{update,mean_return,success_rate,actor_loss,value_loss}], episodes, steps, elapsed_s, model_path, eval}` |
 | POST | `/api/rl/stop` | 请求停止（当前 rollout 结束后停止） |
-| POST | `/api/rl/commit` | 把训练产出的 `.pt` 登记进模型库（`kind=rl`），并写一条 `rl_reach` / `rl_push` Benchmark 记录（成功=eval 成功率 >50%）|
-| POST | `/api/rl/infer` | `{model_id?:int, episodes?:10}` 加载已登记的 RL 模型，在 `RLEnv` 里真跑新回合评估；返回 `{model_id, model, task, eval:{success_rate, mean_return, mean_length, returns}}` |
-| POST | `/api/rl/play` | `{model_id?:int, steps?:500, record?:true}` 把 RL 策略接到**实时** MuJoCo 仿真：观测取自实时 snapshot，动作为关节增量，成功=TCP 到目标 ≤20 mm；返回 `{success, final_distance_m, target, steps, elapsed_s, replay}`，并记回放 |
+| POST | `/api/rl/commit` | 把训练产出的 `.pt` 登记进模型库（`kind=rl`，记录 `action_mode / obs_version / action_repeat / eval_seed`），并写一条 `rl_reach` / `rl_push` Benchmark 记录（成功=eval 成功率 >50%）|
+| POST | `/api/rl/infer` | `{model_id?:int, episodes?:10, eval_seed?:int}` 加载已登记的 RL 模型，按检查点环境配置在 `RLEnv` 里真跑新回合评估（传 `eval_seed` 可确定性复测）；返回 `{model_id, model, task, action_mode, obs_version, eval_seed, eval:{success_rate, mean_return, mean_length, mean_final_distance_m, returns}}` |
+| POST | `/api/rl/play` | `{model_id?:int, steps?:500, record?:true, seed?:int, realtime?:true}` 把 RL 策略接到**实时** MuJoCo 仿真，同时支持 `reach`（TCP 误差 ≤20 mm）与 `push`（闭合指同步重置 + `ee_delta` 3 维雅可比 DLS / `joint_delta` 推物至目标区 ≤30 mm）；返回 `{model_id, model, task, action_mode, obs_version, success, final_distance_m, target, object_pos?, steps, elapsed_s, replay}` 并记回放 |
 | GET | `/api/models` | 模型列表 |
-| POST | `/api/models/{id}/load` | 加载模型 |
-| POST | `/api/models/{id}/infer` | `{steps:200,hz:10}` 真实策略回合（可能耗时数十秒）。时间尺度：每个动作保持 `1/hz` 秒仿真（60 步 @10 Hz = 6 s 仿真），返回 `sim_duration_s`、`scene_changed`、按物体名统计的 `object_displacement` |
+| POST | `/api/models/{id}/load` | 加载 BC 模型（返回 `obs_dim / act_dim / obs_mode / action_mode / policy_hz`） |
+| POST | `/api/models/{id}/infer` | `{steps:200, hz?:10, record?:true}` 真实策略回合（在每个策略步的物理子步内线性插值执行器目标）；对声明式任务场景由 `TaskEvaluator` 严格判定 `success` 并返回 `eval_mode` 与 `task_eval` |
+| POST | `/api/models/{id}/eval` | `{episodes?:10, eval_seed?:1000, randomize?:true, max_steps?:120, object_jitter_xy?, preset?}` 在固定未见种子集上运行多回合真实 MuJoCo 闭环评估并按 `TaskEvaluator` 统计任务完成率，返回 `{success_rate, successes, episodes, mean_steps, elapsed_s, per_episode}` |
 
 ### 3.9 回放
 
@@ -286,8 +293,9 @@ robot.benchmark("pick_place")
 {"type":"footer","success":true,"n":600,"duration_s":5.99}
 ```
 
-行为克隆观测 = `q(6)+tcp.pos(3)+tcp.euler(3)+gripper(1)` = 13 维；
-动作 = `action_q(6)+action_gripper(1)` = 7 维。
+行为克隆观测支持两种模式：
+- **BC v2（`obs_mode="task_state"`，推荐）**：`q(6) + tcp.pos(3) + rot6d(6) + gripper(1) + grasp_contact(1) + obj_pos(3) + goal_pos(3) + (obj-tcp)(3) + (goal-tcp)(3) + (goal-obj)(3)` = **32 维**（启用 `include_qd=true` 时追加 `qd(6)` 共 38 维）；动作默认 `action_mode="delta_q"`（前瞻 `k` 步目标关节增量 `action_q[t+k] - q[t]` + 目标夹爪开度，共 7 维，带动作归一化与 LayerNorm）。
+- **BC v1（`obs_mode="proprio"`，向后兼容）**：`q(6) + tcp.pos(3) + tcp.euler(3) + gripper(1)` = **13 维**；动作 `action_mode="raw"` = `action_q(6) + action_gripper(1)` = 7 维。
 
 ---
 
