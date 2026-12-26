@@ -190,25 +190,45 @@ class Simulator(PhysicsBackend):
 
     def _apply_scene_poses(self) -> None:
         self.data.qpos[:] = 0.0
+        task_init = (
+            self.scene.task.get("init")
+            if isinstance(self.scene.task, dict) and isinstance(self.scene.task.get("init"), dict)
+            else None
+        )
+        custom_home = task_init.get("robot_home_q") if task_init is not None else None
+        if isinstance(custom_home, (list, tuple)) and len(custom_home) == self.binding.dof:
+            raw_home = np.asarray(custom_home, dtype=np.float64)
+        else:
+            raw_home = self.profile.default_home_qpos()
         home_q = np.clip(
-            self.profile.default_home_qpos(),
+            raw_home,
             self.binding.arm_lower,
             self.binding.arm_upper,
         )
         for qadr, val in zip(self.binding.arm_qpos_adr, home_q):
             self.data.qpos[qadr] = float(val)
-        grip_home = self.profile.gripper.home_joint_pos()
-        for qadr in self.binding.gripper_qpos_adr:
-            self.data.qpos[qadr] = float(grip_home)
+
+        custom_grip = task_init.get("gripper_open_m") if task_init is not None else None
+        if custom_grip is not None and self.profile.gripper.mode == "parallel_two_finger":
+            grip_vals = self.profile.gripper.opening_to_ctrl(float(custom_grip))
+            for qadr, gval in zip(self.binding.gripper_qpos_adr, grip_vals):
+                self.data.qpos[qadr] = float(gval)
+        else:
+            grip_home = self.profile.gripper.home_joint_pos()
+            for qadr in self.binding.gripper_qpos_adr:
+                self.data.qpos[qadr] = float(grip_home)
+
         for obj in self.scene.objects:
             adr = self._object_free_adr[obj.object_id]
             self.data.qpos[adr:adr + 3] = np.array(obj.pos, dtype=np.float64)
-            self.data.qpos[adr + 3:adr + 7] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            self.data.qpos[adr + 3:adr + 7] = quat_normalize(obj.quat)
         self.data.qvel[:] = 0.0
         self.data.qacc_warmstart[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
         self.data.time = 0.0
         self._sync_ctrl_to_qpos()
+        if custom_grip is not None:
+            self.set_gripper_opening(float(custom_grip))
 
     def _sync_ctrl_to_qpos(self) -> None:
         for qadr, aid in zip(self.binding.arm_qpos_adr, self.binding.arm_actuator_ids):
@@ -258,6 +278,7 @@ class Simulator(PhysicsBackend):
             for obj in self.scene.objects:
                 if obj.object_id == object_id:
                     obj.pos = (float(p[0]), float(p[1]), float(p[2]))
+                    obj.quat = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
                     break
             mujoco.mj_forward(self.model, self.data)
             return True
@@ -486,12 +507,16 @@ class Simulator(PhysicsBackend):
             obj2 = r2 == "object"
             table1 = r1 == "table"
             table2 = r2 == "table"
+            obs1 = r1 == "obstacle"
+            obs2 = r2 == "obstacle"
 
             if (grip1 and obj2) or (grip2 and obj1):
                 continue  # 正常夹持接触不计为异常碰撞
 
             if (arm1 and obj2) or (arm2 and obj1):
                 pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-物体"})
+            elif ((arm1 or grip1) and obs2) or ((arm2 or grip2) and obs1):
+                pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-障碍物"})
             elif ((arm1 or grip1) and table2) or ((arm2 or grip2) and table1):
                 pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-实验台"})
             elif arm1 and arm2:

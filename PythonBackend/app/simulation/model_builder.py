@@ -43,6 +43,7 @@ from .scene import (
     CYLINDER_HEIGHT,
     TABLE_CENTER,
     TABLE_HALF,
+    FixtureSpec,
     ObjectSpec,
     SceneSpec,
 )
@@ -461,6 +462,43 @@ def _add_builtin_eai_a6(spec: mujoco.MjSpec) -> None:
         act.trntype = mujoco.mjtTrn.mjTRN_JOINT
 
 
+def _add_fixtures(spec: mujoco.MjSpec, fixtures: list[FixtureSpec]) -> None:
+    """将静态工装/障碍物编译为无关节固定刚体，参与机械臂与物体的真实碰撞。"""
+    for fix in fixtures:
+        gtype = (
+            mujoco.mjtGeom.mjGEOM_CYLINDER
+            if fix.kind == "cylinder"
+            else mujoco.mjtGeom.mjGEOM_BOX
+        )
+        body = spec.worldbody.add_body(
+            name=f"fixture_{fix.fixture_id}",
+            pos=[float(fix.pos[0]), float(fix.pos[1]), float(fix.pos[2])],
+            quat=[float(v) for v in fix.quat],
+        )
+        size = (
+            [float(fix.size[0]), float(fix.size[1]), 0.0]
+            if fix.kind == "cylinder"
+            else [float(fix.size[0]), float(fix.size[1]), float(fix.size[2])]
+        )
+        geom_kwargs: dict[str, Any] = {
+            "name": f"fixture_{fix.fixture_id}_geo",
+            "type": gtype,
+            "size": size,
+            "contype": 4,
+            "conaffinity": 13,
+            "friction": [1.0, 0.01, 0.001],
+            "solref": [0.004, 1.0],
+            "solimp": [0.95, 0.99, 0.001, 0.5, 2.0],
+        }
+        if fix.rgba is not None:
+            geom_kwargs["rgba"] = [float(v) for v in fix.rgba]
+        elif fix.color in COLOR_RGB:
+            geom_kwargs["material"] = f"mat_{fix.color}"
+        else:
+            geom_kwargs["material"] = "mat_arm_dark"
+        body.add_geom(**geom_kwargs)
+
+
 def _add_objects(spec: mujoco.MjSpec, objects: list[ObjectSpec]) -> None:
     geom_type_map = {
         "cube": mujoco.mjtGeom.mjGEOM_BOX,
@@ -475,6 +513,7 @@ def _add_objects(spec: mujoco.MjSpec, objects: list[ObjectSpec]) -> None:
         body = spec.worldbody.add_body(
             name=f"obj_{obj.object_id}",
             pos=[float(obj.pos[0]), float(obj.pos[1]), float(obj.pos[2])],
+            quat=[float(v) for v in obj.quat],
         )
         body.add_freejoint(name=f"free_{obj.object_id}")
         body.add_geom(
@@ -497,13 +536,15 @@ def _add_zones(spec: mujoco.MjSpec, zones: list[Any]) -> None:
             name=f"zone_{i}",
             pos=[float(z.pos[0]), float(z.pos[1]), 0.0015],
         )
+        zcolor = getattr(z, "color", "green")
+        rgb = COLOR_RGB.get(zcolor, COLOR_RGB["green"])
         zbody.add_geom(
             name=f"zone_{i}_geo",
             type=mujoco.mjtGeom.mjGEOM_CYLINDER,
             size=[float(z.radius), 0.0015, 0.0],
             contype=0,
             conaffinity=0,
-            rgba=[0.15, 0.75, 0.35, 0.35],
+            rgba=_rgba(rgb, alpha=0.35),
             mass=0.0,
         )
 
@@ -549,6 +590,8 @@ def build_scene_spec(
         attach_robot_to_scene(spec, prof)
 
     _add_fixed_cameras(spec)
+    if scene.fixtures:
+        _add_fixtures(spec, scene.fixtures)
     if with_objects:
         _add_objects(spec, scene.objects)
     _add_zones(spec, scene.zones)

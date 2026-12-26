@@ -8,6 +8,7 @@ from typing import Any, Callable
 import numpy as np
 
 from ..lab import LabError, Laboratory
+from ..planning.planning import PlanningError, plan_clearance_transport
 from .multi_place import choose_slot, clear_column
 
 TASKS: dict[str, dict[str, Any]] = {
@@ -40,6 +41,31 @@ TASKS: dict[str, dict[str, Any]] = {
         "name": "连续堆叠",
         "description": "把 3 个立方体叠成稳定的一摞。",
         "preset": "stacking",
+    },
+    "occluded_grasp": {
+        "name": "遮挡与杂乱抓取",
+        "description": "目标红方块被顶棚物理遮挡，自动切多视角识别并无碰撞抓出放入目标区。",
+        "preset": "clutter_occluded",
+    },
+    "obstacle_pick_place": {
+        "name": "避障搬运",
+        "description": "抓取红方块并经越障/避障轨迹跨越中间隔板放至目标区，全程零障碍碰撞。",
+        "preset": "obstacle_transport",
+    },
+    "color_sorting": {
+        "name": "多区域颜色分拣",
+        "description": "视觉识别 4 个红/蓝物体并按颜色分别分拣放入红区与蓝区。",
+        "preset": "sorting",
+    },
+    "peg_insertion": {
+        "name": "接触约束插销入槽",
+        "description": "抓取 34×34×60 mm 插销，高精度对位并竖直插入 ±5.5 mm 窄间隙插槽。",
+        "preset": "peg_insertion",
+    },
+    "push_goal": {
+        "name": "接触推动到位",
+        "description": "保持物体贴桌不离台，用闭合夹爪将红方块推入目标区。",
+        "preset": "push_goal",
     },
 }
 
@@ -77,12 +103,22 @@ def _zone_center(lab: Laboratory) -> np.ndarray:
 
 
 def _pick_and_lift(lab: Laboratory, color: str, shape: str, lift: float = 0.10,
-                   hint_xy=None) -> dict[str, Any]:
+                   hint_xy=None, *, multiview: bool = False, approach_h: float = 0.12,
+                   grasp_z_offset: float = 0.0, avoid_obstacles: bool = False) -> dict[str, Any]:
     before = {o["id"]: np.array(o["pos"]) for o in _scene_objects(lab)}
-    picked = lab.vision_pick(color=color, shape=shape, hint_xy=hint_xy)
+    picked = lab.vision_pick(
+        color=color,
+        shape=shape,
+        approach_h=approach_h,
+        hint_xy=hint_xy,
+        multiview=multiview,
+        lift_h=lift,
+        grasp_z_offset=grasp_z_offset,
+        avoid_obstacles=avoid_obstacles,
+    )
     time.sleep(0.2)
     after = {o["id"]: np.array(o["pos"]) for o in _scene_objects(lab)}
-    lifted_ids = [oid for oid in before if oid in after and after[oid][2] - before[oid][2] > lift * 0.5]
+    lifted_ids = [oid for oid in before if oid in after and after[oid][2] - before[oid][2] > lift * 0.45]
     tcp = np.array(lab.engine.sim.snapshot()["tcp"]["pos"])
     hold_offset_z = 0.018
     half_h = 0.02
@@ -95,7 +131,9 @@ def _pick_and_lift(lab: Laboratory, color: str, shape: str, lift: float = 0.10,
                 break
     return {"picked": picked, "lifted": lifted_ids, "target": picked.get("object"),
             "object_id": lifted_ids[0] if lifted_ids else None,
-            "hold_offset_z": hold_offset_z, "half_h": half_h}
+            "hold_offset_z": hold_offset_z, "half_h": half_h,
+            "camera_used": picked.get("camera_used"),
+            "fallback_reason": picked.get("fallback_reason")}
 
 
 def _obj_pos(lab: Laboratory, object_id: str) -> np.ndarray | None:
@@ -370,6 +408,270 @@ def _multi_grasp(lab: Laboratory, metrics: dict[str, Any]) -> list[str]:
     return evaluate()
 
 
+def _run_occluded_grasp(lab: Laboratory, metrics: dict[str, Any]) -> tuple[bool, float | None]:
+    """遮挡与杂乱抓取：先确认 top_cam 被挡，再切多视角定位抓出并放入目标区。"""
+    lab.task_tracker.reset(lab.engine.sim.snapshot())
+    top_red = lab.detect(color="red", camera="top_cam")
+    metrics["top_cam_red_count"] = len(top_red)
+
+    res = _pick_and_lift(
+        lab, "red", "cube",
+        lift=0.07, approach_h=0.08, multiview=True, avoid_obstacles=True,
+    )
+    metrics["camera_used"] = res.get("camera_used")
+    metrics["fallback_reason"] = res.get("fallback_reason")
+    metrics["lifted"] = res["lifted"]
+    if not res["lifted"]:
+        metrics["reason"] = "遮挡场景抓取失败"
+        return False, None
+
+    # 先保持低高度从遮挡棚下方向前撤出，避免抬高碰棚顶
+    zone = _zone_center(lab)
+    down_quat = lab._tool_down_quat()
+    exit_pos = [0.33, -0.06, 0.11]
+    try:
+        lab.move_l(exit_pos, quat=down_quat, speed=0.08, label="遮挡抓取：低位撤出棚下")
+    except LabError:
+        lab.plan_collision_free(position=exit_pos, quat=down_quat, speed=0.8, label="遮挡抓取：避障撤出棚下")
+        lab.execute_last_plan()
+    lab.engine.controller.wait_motion(timeout=25)
+
+    _release_at(lab, zone[:2], hold_offset_z=res["hold_offset_z"],
+                half_h=res["half_h"], object_id=res["object_id"])
+    _settle(lab, 60)
+    lab.task_tracker.update(lab.engine.sim.snapshot())
+    ev = lab.evaluate_task()
+    metrics["task_eval"] = ev
+    err = ev.get("metrics", {}).get("min_error_m")
+    return bool(ev["satisfied"]), (float(err) if err is not None else None)
+
+
+def _run_obstacle_pick_place(lab: Laboratory, metrics: dict[str, Any]) -> tuple[bool, float | None]:
+    """避障搬运：视觉抓取红方块 -> 越障搬运规划跨越隔板 -> 放置 -> 严格零障碍碰撞校验。"""
+    lab.task_tracker.reset(lab.engine.sim.snapshot())
+    res = _pick_and_lift(
+        lab, "red", "cube",
+        lift=0.09, approach_h=0.10, avoid_obstacles=True,
+    )
+    metrics["lifted"] = res["lifted"]
+    if not res["lifted"]:
+        metrics["reason"] = "抓取阶段失败"
+        return False, None
+
+    zone = _zone_center(lab)
+    down_quat = lab._tool_down_quat()
+    q_now = lab.engine.sim.joint_positions()
+    above_target = np.array([float(zone[0]), float(zone[1]), 0.18], dtype=np.float64)
+    try:
+        traj = plan_clearance_transport(
+            lab.engine.kin,
+            q_now,
+            above_target,
+            down_quat,
+            lab.scene.fixtures,
+            held_height_m=float(res["half_h"] * 2.0),
+            clearance_margin_m=0.055,
+            speed_scale=0.85,
+            label="避障搬运：越过隔板",
+        )
+    except PlanningError as exc:
+        raise LabError(str(exc), code=exc.code, detail=exc.detail) from exc
+    metrics["transport_meta"] = dict(traj.meta)
+    lab._last_trajectory = traj
+    if traj.tcp_path:
+        lab.engine.set_debug_marker("trajectory", traj.tcp_path)
+    lab.engine.controller.execute_trajectory(traj)
+    if not lab.engine.controller.wait_motion(timeout=30):
+        raise LabError("越障搬运轨迹执行超时", code="motion_timeout")
+    time.sleep(0.15)
+
+    _release_at(lab, zone[:2], hold_offset_z=res["hold_offset_z"],
+                half_h=res["half_h"], object_id=res["object_id"])
+    _settle(lab, 60)
+    lab.task_tracker.update(lab.engine.sim.snapshot())
+    ev = lab.evaluate_task()
+    metrics["task_eval"] = ev
+    err = ev.get("metrics", {}).get("min_error_m")
+    return bool(ev["satisfied"]), (float(err) if err is not None else None)
+
+
+def _run_color_sorting(lab: Laboratory, metrics: dict[str, Any]) -> tuple[bool, float | None]:
+    """多区域颜色分拣：依次识别并按颜色分流至红区 / 蓝区（每区防碰撞排布）。"""
+    lab.task_tracker.reset(lab.engine.sim.snapshot())
+    task_dict = lab.scene.task or {}
+    mapping: dict[str, str] = {"red": "zone_red", "blue": "zone_blue"}
+    for pred in task_dict.get("predicates") or []:
+        if pred.get("kind") == "all_sorted":
+            mapping = dict((pred.get("params") or {}).get("mapping") or mapping)
+            break
+    zones_by_name = {z.name: z for z in lab.scene.zones}
+    layouts: dict[str, list[np.ndarray]] = {zn: [] for zn in zones_by_name}
+    targets_log: list[dict[str, Any]] = []
+    metrics["targets"] = targets_log
+
+    # 按初始位置从外向内顺序抓取，避免扫碰其他物体
+    objs_initial = sorted(_scene_objects(lab), key=lambda o: (-float(o["pos"][0]), float(o["pos"][1])))
+    for idx, obj in enumerate(objs_initial):
+        color = str(obj["color"])
+        zname = mapping.get(color)
+        if not zname or zname not in zones_by_name:
+            continue
+        zone = zones_by_name[zname]
+        zcenter = np.array(zone.pos[:2], dtype=np.float64)
+        rec: dict[str, Any] = {
+            "id": obj["id"], "name": obj["name"], "color": color, "target_zone": zname,
+            "lifted_ids": [], "planned_xy": None, "collisions": [], "reason": None,
+        }
+        targets_log.append(rec)
+        kind = "cube" if obj["kind"] == "stack_cube" else obj["kind"]
+        try:
+            _park(lab, lift_first=(idx == 0))
+            cur_obj = _obj_pos(lab, obj["id"])
+            hint = (float(cur_obj[0]), float(cur_obj[1])) if cur_obj is not None else (obj["pos"][0], obj["pos"][1])
+            res = _pick_and_lift(lab, color, kind, lift=0.09, hint_xy=hint)
+            rec["lifted_ids"] = res["lifted"]
+            if not res["lifted"]:
+                rec["reason"] = "not_lifted"
+                continue
+            _place_at(
+                lab, zcenter,
+                hold_offset_z=res["hold_offset_z"],
+                half_h=res["half_h"],
+                object_id=res["object_id"],
+                layout=layouts[zname],
+                target=rec,
+                radius=float(zone.radius),
+            )
+        except LabError as exc:
+            rec["reason"] = exc.code
+            metrics.setdefault("errors", []).append(f"{obj['name']}: {exc}")
+
+    _settle(lab, 60)
+    lab.task_tracker.update(lab.engine.sim.snapshot())
+    ev = lab.evaluate_task()
+    metrics["task_eval"] = ev
+    err = ev.get("metrics", {}).get("max_sort_error_m")
+    return bool(ev["satisfied"]), (float(err) if err is not None else None)
+
+
+def _run_peg_insertion(lab: Laboratory, metrics: dict[str, Any]) -> tuple[bool, float | None]:
+    """接触约束插销入槽：高位夹持插销上部 -> 精确闭环对位 -> 分段竖直缓慢入槽释放。"""
+    lab.task_tracker.reset(lab.engine.sim.snapshot())
+    # 60 mm 高插销：抓在顶部附近（grasp_z ≈ 0.071），使指尖（TCP 下 37 mm）落在 z≈34 mm，
+    # 即使插销完全落底（z_bot=0）指尖也高于 30 mm 插槽围壁，实现无卡阻纯接触入槽。
+    res = _pick_and_lift(
+        lab, "red", "cube",
+        lift=0.09, approach_h=0.09, grasp_z_offset=0.011,
+    )
+    metrics["lifted"] = res["lifted"]
+    if not res["lifted"]:
+        metrics["reason"] = "插销抓取失败"
+        return False, None
+
+    zone = _zone_center(lab)
+    slot_xy = zone[:2]
+    peg_id = res["object_id"]
+    half_h = float(res["half_h"])
+    hold_offset_z = float(res["hold_offset_z"])
+    down_quat = lab._tool_down_quat()
+
+    # 1) 移到插槽正上方并做第一轮精密对位（< 1.5 mm）
+    above_z = float(max(0.16, 0.07 + half_h + hold_offset_z))
+    _goto_above(lab, slot_xy, above_z, "插销入槽：移至插槽上方")
+    if peg_id is not None:
+        _align_held_object(lab, slot_xy, peg_id, tolerance=0.0015, rounds=6)
+
+    # 2) 下降至插槽口上方 6 mm 处做二次对位（防止下移过程引入微量摆偏）
+    entry_z = float(0.036 + half_h + hold_offset_z)
+    lab.move_l([float(slot_xy[0]), float(slot_xy[1]), entry_z], quat=down_quat,
+               speed=0.03, label="插销入槽：下降至槽口对准位", check_obstacles=False)
+    lab.engine.controller.wait_motion(timeout=25)
+    time.sleep(0.15)
+    if peg_id is not None:
+        _align_held_object(lab, slot_xy, peg_id, tolerance=0.0012, rounds=5)
+
+    # 3) 极低速竖直受控插入到底部（离开桌面 2 mm 释放，避免硬压）
+    cur_tcp = np.array(lab.engine.sim.snapshot()["tcp"]["pos"])
+    seat_z = float(half_h + 0.002 + hold_offset_z)
+    lab.move_l([float(cur_tcp[0]), float(cur_tcp[1]), seat_z], quat=down_quat,
+               speed=0.015, label="插销入槽：竖直缓慢插入", check_obstacles=False)
+    lab.engine.controller.wait_motion(timeout=25)
+    time.sleep(0.35)
+
+    # 4) 分段松开夹爪并垂直撤出
+    lab.gripper(0.044)
+    time.sleep(0.3)
+    lab.gripper_open()
+    time.sleep(0.5)
+    lab.move_l([float(cur_tcp[0]), float(cur_tcp[1]), float(seat_z + 0.11)], quat=down_quat,
+               speed=0.04, label="插销入槽：垂直撤出", check_obstacles=False)
+    lab.engine.controller.wait_motion(timeout=25)
+
+    _settle(lab, 60)
+    lab.task_tracker.update(lab.engine.sim.snapshot())
+    ev = lab.evaluate_task()
+    metrics["task_eval"] = ev
+    err = ev.get("metrics", {}).get("insert_xy_error_m")
+    return bool(ev["satisfied"]), (float(err) if err is not None else None)
+
+
+def _run_push_goal(lab: Laboratory, metrics: dict[str, Any]) -> tuple[bool, float | None]:
+    """接触推动到位：闭合夹爪在桌面多冲程闭环推动红方块进入目标区（全程不离桌）。"""
+    lab.task_tracker.reset(lab.engine.sim.snapshot())
+    lab.gripper_close()
+    time.sleep(0.35)
+    zone = _zone_center(lab)
+    goal_xy = zone[:2]
+    down_quat = lab._tool_down_quat()
+    push_z = 0.052  # TCP 52 mm -> 指尖 15 mm，正中推动 40 mm 方块且不擦桌
+    strokes: list[dict[str, Any]] = []
+    metrics["strokes"] = strokes
+
+    for stroke in range(3):
+        # 每次推动前抬至安全高度，用真实视觉定位红方块
+        tcp_now = np.array(lab.engine.sim.snapshot()["tcp"]["pos"])
+        if float(tcp_now[2]) < 0.14:
+            lab.move_l([float(tcp_now[0]), float(tcp_now[1]), 0.16], quat=down_quat,
+                       speed=0.10, label=f"推动：第 {stroke + 1} 次抬升观察")
+            lab.engine.controller.wait_motion(timeout=15)
+        _park(lab, lift_first=False)
+        dets = lab.detect(color="red", shape="cube", camera="top_cam")
+        if not dets:
+            dets = lab.detect(color="red", camera="top_cam")
+        if not dets:
+            metrics["reason"] = "视觉未检测到红方块"
+            break
+        obj_xy = np.array(dets[0]["pos_world"][:2], dtype=np.float64)
+        vec = goal_xy - obj_xy
+        dist = float(np.linalg.norm(vec))
+        strokes.append({"stroke": stroke + 1, "start_xy": obj_xy.tolist(), "dist_m": round(dist, 4)})
+        if dist <= 0.020:
+            break
+        u = vec / max(dist, 1e-6)
+        behind_xy = obj_xy - u * 0.058
+        # 指面到中心约 0.024 m，略超前推 4 mm 克服末端静摩擦
+        end_xy = goal_xy - u * 0.022
+
+        _goto_above(lab, behind_xy, 0.14, f"推动：移至方块后方({stroke + 1})")
+        lab.move_l([float(behind_xy[0]), float(behind_xy[1]), push_z], quat=down_quat,
+                   speed=0.05, label=f"推动：下降至推点({stroke + 1})")
+        lab.engine.controller.wait_motion(timeout=20)
+        lab.move_l([float(end_xy[0]), float(end_xy[1]), push_z], quat=down_quat,
+                   speed=0.045, label=f"推动：水平推向目标区({stroke + 1})")
+        lab.engine.controller.wait_motion(timeout=25)
+        time.sleep(0.2)
+        lab.move_l([float(end_xy[0]), float(end_xy[1]), 0.15], quat=down_quat,
+                   speed=0.08, label=f"推动：抬离({stroke + 1})")
+        lab.engine.controller.wait_motion(timeout=15)
+
+    _settle(lab, 60)
+    lab.task_tracker.update(lab.engine.sim.snapshot())
+    ev = lab.evaluate_task()
+    metrics["task_eval"] = ev
+    err = ev.get("metrics", {}).get("push_error_m")
+    return bool(ev["satisfied"]), (float(err) if err is not None else None)
+
+
 def _award(task: str, success: bool, duration: float, error_m: float | None,
            metrics: dict[str, Any], lab: Laboratory) -> None:
     lab.stats["benchmarks"] += 1
@@ -507,6 +809,31 @@ def _run_benchmark_inner(lab: Laboratory, task: str) -> dict[str, Any]:
                 lab.stats["stacks"] += 1
                 lab.medals.award("first_stack")
                 lab.medals.award("hard_task")
+        elif task == "occluded_grasp":
+            success, error_m = _run_occluded_grasp(lab, metrics)
+            if success:
+                lab.stats["places"] += 1
+                lab.medals.award("hard_task", note="遮挡与杂乱抓取通过")
+        elif task == "obstacle_pick_place":
+            success, error_m = _run_obstacle_pick_place(lab, metrics)
+            if success:
+                lab.stats["places"] += 1
+                lab.medals.award("hard_task", note="避障搬运通过")
+        elif task == "color_sorting":
+            success, error_m = _run_color_sorting(lab, metrics)
+            if success:
+                lab.stats["places"] += 4
+                lab.medals.award("hard_task", note="多区域颜色分拣通过")
+        elif task == "peg_insertion":
+            success, error_m = _run_peg_insertion(lab, metrics)
+            if success:
+                lab.stats["places"] += 1
+                lab.medals.award("hard_task", note="接触约束插销入槽通过")
+        elif task == "push_goal":
+            success, error_m = _run_push_goal(lab, metrics)
+            if success:
+                lab.stats["places"] += 1
+                lab.medals.award("hard_task", note="接触推动到位通过")
         else:  # pragma: no cover
             raise LabError(f"任务 {task} 未实现", code="not_implemented")
     except LabError as exc:

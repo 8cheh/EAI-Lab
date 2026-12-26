@@ -218,15 +218,24 @@ func _test_scene_graph_all_geoms() -> void:
 					{"name": "g_msh", "type": "mesh", "mesh_hash": "deadbeef0001", "is_visual": true, "is_collision": false},
 					{"name": "g_col_only", "type": "box", "size": [0.05, 0.05, 0.05], "is_visual": false, "is_collision": true},
 				],
-			}
+			},
+			{
+				"name": "zone_0", "role": "decor", "static": true,
+				"pos": [0.40, -0.14, 0.0015], "quat": [1, 0, 0, 0],
+				"geoms": [
+					{"name": "zone_0_geo", "type": "cylinder", "size": [0.06, 0.0015, 0.0], "is_visual": true, "is_collision": false},
+				],
+			},
 		],
 		"cameras": [
 			{"name": "wrist_cam", "body": "all_body", "pos": [0, -0.05, 0.03], "quat": [0, 1, 0, 0], "fovy": 55.0},
 			{"name": "top_cam", "body": "world", "pos": [0.34, 0.0, 1.05], "quat": [1, 0, 0, 0], "fovy": 45.0},
 		],
 	}
-	lv.build(disp, {"objects": [], "zones": []})
+	lv.build(disp, {"objects": [], "zones": [{"name": "target_zone", "pos": [0.40, -0.14, 0.0], "radius": 0.06, "color": "green", "label": "目标区"}]})
 	check(lv.body_nodes.has("all_body"), "all_body 未构建")
+	check(not lv.body_nodes.has("zone_0"), "scene.zones 已存在时不应重复实例化 display.bodies 中的 zone_0")
+	check(lv.scene_graph._zone_root.get_child_count() == 1, "scene.zones 目标区圆盘数量异常")
 	check(lv.scene_graph.visual_geom_count() == 7, "7 种视觉几何数量异常: %d" % lv.scene_graph.visual_geom_count())
 	check(lv.scene_graph.collision_geom_count() == 4, "碰撞几何分层数量异常: %d" % lv.scene_graph.collision_geom_count())
 	check(lv.wrist_cam != null and absf(lv.wrist_cam.fov - 55.0) < 0.01, "wrist_cam 未从 display.cameras 动态挂载")

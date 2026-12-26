@@ -27,6 +27,8 @@ from .simulation.model_builder import CAMERA_NAMES, robot_metadata
 from .simulation.scene import (
     COLOR_NAMES_ZH,
     KIND_NAMES_ZH,
+    PRESETS,
+    PRESET_DESCRIPTIONS,
     ObjectSpec,
     SceneSpec,
     ZoneSpec,
@@ -35,6 +37,7 @@ from .simulation.scene import (
     DEFAULT_SIZE,
 )
 from .simulation.simulator import HOME_QPOS, Simulator, euler_xyz_to_quat
+from .tasks.task_spec import EpisodeTracker, TaskEvaluator, TaskSpec, materialize_scene
 
 DOWN_EULER = (math.pi, 0.0, 0.0)   # 工具轴朝下的末端姿态（TCP +z → 世界 -z）
 
@@ -55,9 +58,12 @@ class Laboratory:
         self.lock = threading.RLock()
         self.db = db or get_db()
         self.scene = build_preset(scene_name)
+        self._base_scene = SceneSpec.from_dict(self.scene.to_dict())
         self.engine = SimulationEngine(self.scene, control_hz=SETTINGS.sim_control_hz,
                                        physics_dt=SETTINGS.sim_physics_dt,
                                        realtime=realtime, state_hz=SETTINGS.state_hz)
+        self.task_tracker = EpisodeTracker()
+        self.task_tracker.reset(self.engine.sim.snapshot())
         self.medals = MedalService(self.db)
         self.recorder = DemonstrationRecorder(self.engine)
         self.replays = ReplayStore(self.db)
@@ -86,6 +92,7 @@ class Laboratory:
         self._grasp_check: dict[str, Any] | None = None
         self._engine_events: list[dict[str, Any]] = []
         self.engine.add_event_listener(self._on_engine_event)
+        self.engine.add_tick_listener(self._on_sim_tick)
         self.engine.controller.add_listener(self._on_controller_event)
         if start_engine:
             self.engine.start()
@@ -110,10 +117,18 @@ class Laboratory:
                 self._engine_events.pop(0)
 
     def _on_controller_event(self, event: str, payload: dict[str, Any]) -> None:
-        if event == "motion_start" and payload.get("kind") in ("joint", "cartesian", "velocity"):
+        if event == "motion_start" and payload.get("kind") in ("joint", "cartesian", "velocity", "collision_free"):
             self.stats["trajectories"] += 1
             self.medals.award("first_robot_control")
             self.medals.award("first_trajectory")
+
+    def _on_sim_tick(self, step_counter: int) -> None:
+        # 50 Hz 追踪回合统计（峰值高度、稳定帧、障碍物碰撞），开销极低且不漏瞬时碰撞
+        if step_counter % 2 == 0:
+            try:
+                self.task_tracker.update(self.engine.sim.snapshot())
+            except Exception:
+                pass
 
 
     def _ensure_scene_mutable(self) -> None:
@@ -218,6 +233,7 @@ class Laboratory:
         snap["motion"] = self.engine.controller.state()
         snap["grasp_check"] = self._grasp_check
         snap["last_vision"] = self._last_vision
+        snap["task_eval"] = self.evaluate_task(snap)
         markers = self.engine.debug_markers()
         if markers:
             snap["debug_markers"] = markers
@@ -253,7 +269,7 @@ class Laboratory:
         return self.engine.controller.state()
 
     def move_l(self, position, *, euler=None, quat=None, speed: float = 0.1,
-               label: str = "末端直线运动") -> dict[str, Any]:
+               label: str = "末端直线运动", check_obstacles: bool = True) -> dict[str, Any]:
         pos = self._as_float_array(position, "目标位置", 3)
         if euler is not None:
             euler = self._as_float_array(euler, "目标姿态（RPY）", 3).tolist()
@@ -268,7 +284,8 @@ class Laboratory:
         except (TypeError, ValueError) as exc:
             raise LabError(f"速度参数必须是数字：{exc}", code="bad_argument") from exc
         try:
-            self.engine.controller.move_l(pos, euler=euler, quat=quat, speed=speed, label=label)
+            self.engine.controller.move_l(pos, euler=euler, quat=quat, speed=speed,
+                                          label=label, check_obstacles=check_obstacles)
         except Exception as exc:
             raise LabError(str(exc), code=getattr(exc, "code", "planning_failed"),
                            detail=getattr(exc, "detail", {})) from exc
@@ -310,6 +327,7 @@ class Laboratory:
     def reset(self) -> dict[str, Any]:
         self.engine.reset()
         self._grasp_check = None
+        self.task_tracker.reset(self.engine.sim.snapshot())
         return self.state()
 
     def step(self, n: int = 1) -> dict[str, Any]:
@@ -366,12 +384,14 @@ class Laboratory:
             self.engine.set_debug_marker("trajectory", traj.tcp_path)
         return traj.to_summary()
 
-    def plan_cartesian(self, position, euler=None, speed: float = 0.1) -> dict[str, Any]:
+    def plan_cartesian(self, position, euler=None, speed: float = 0.1,
+                       *, check_obstacles: bool = True) -> dict[str, Any]:
         from .planning.planning import plan_cartesian as _plan
         q_from = self.engine.sim.joint_positions()
         try:
             traj = _plan(self.engine.kin, q_from, self._as_float_array(position, "目标位置", 3),
-                         target_euler=euler, max_linear_speed=speed)
+                         target_euler=euler, max_linear_speed=speed,
+                         check_obstacles=check_obstacles)
         except Exception as exc:
             raise LabError(str(exc), code=getattr(exc, "code", "planning_failed"),
                            detail=getattr(exc, "detail", {})) from exc
@@ -379,6 +399,94 @@ class Laboratory:
         if traj.tcp_path:
             self.engine.set_debug_marker("trajectory", traj.tcp_path)
         return traj.to_summary()
+
+    def plan_collision_free(
+        self,
+        q_goal=None,
+        *,
+        position=None,
+        euler=None,
+        quat=None,
+        speed: float = 1.0,
+        seed: int = 0,
+        max_iters: int = 800,
+        include_objects: bool = False,
+        ignore_object_ids: tuple[str, ...] = (),
+        label: str = "避障轨迹规划",
+    ) -> dict[str, Any]:
+        """基于 Bi-RRT-Connect 的无碰撞关节轨迹规划（支持传关节目标或笛卡尔位姿目标）。"""
+        from .planning.planning import plan_collision_free as _plan_cf
+        dof = self.engine.sim.binding.dof
+        q_from = self.engine.sim.joint_positions()
+        if include_objects:
+            with self.engine.sim.lock:
+                self.engine.kin.sync_free_qpos(self.engine.sim.data.qpos.copy())
+
+        def _col_fn(q: np.ndarray) -> bool:
+            return bool(self.engine.kin.is_state_colliding(
+                q,
+                include_obstacles=True,
+                include_table=True,
+                include_objects=include_objects,
+                ignore_object_ids=ignore_object_ids,
+            ))
+
+        if q_goal is not None:
+            q_tgt = self.engine.kin.clamp(self._as_float_array(q_goal, "目标关节角", dof))
+        elif position is not None:
+            pos = self._as_float_array(position, "目标位置", 3)
+            tq = None
+            te = None
+            if quat is not None:
+                qn = self._as_float_array(quat, "目标姿态（四元数）", 4)
+                norm = float(np.linalg.norm(qn))
+                if norm < 1e-6:
+                    raise LabError("目标姿态四元数不能为零向量", code="bad_argument")
+                tq = qn / norm
+            elif euler is not None:
+                te = self._as_float_array(euler, "目标姿态（RPY）", 3)
+            else:
+                tq = self._tool_down_quat()
+            # 优先挑选无碰撞 IK 解
+            best_q: np.ndarray | None = None
+            last_res = None
+            seeds = [q_from] + list(self.engine.kin.seeds)
+            for s in seeds:
+                res = self.engine.kin.ik(pos, target_euler=te, target_quat=tq, q_seed=s, use_seeds=False)
+                last_res = res
+                if res.ok and not _col_fn(res.q):
+                    best_q = res.q
+                    break
+            if best_q is None:
+                res = self.engine.kin.ik(pos, target_euler=te, target_quat=tq, q_seed=q_from)
+                last_res = res
+                if not res.ok:
+                    raise LabError(res.message, code="ik_failed", detail=res.to_dict())
+                best_q = res.q
+            q_tgt = best_q
+        else:
+            raise LabError("需要提供 q_goal 或 position 参数", code="bad_argument")
+
+        try:
+            traj = _plan_cf(
+                self.engine.kin,
+                q_from,
+                q_tgt,
+                label=label,
+                max_iters=max(50, min(int(max_iters), 3000)),
+                seed=int(seed),
+                speed_scale=float(speed),
+                check_collision_fn=_col_fn,
+            )
+        except Exception as exc:
+            raise LabError(str(exc), code=getattr(exc, "code", "planning_failed"),
+                           detail=getattr(exc, "detail", {})) from exc
+        self._last_trajectory = traj
+        if traj.tcp_path:
+            self.engine.set_debug_marker("trajectory", traj.tcp_path)
+        summary = traj.to_summary()
+        summary["meta"] = dict(traj.meta)
+        return summary
 
     def execute_last_plan(self) -> dict[str, Any]:
         """执行最近一次规划出的完整轨迹，而不是只下发终点直线插值。"""
@@ -409,7 +517,9 @@ class Laboratory:
             except Exception as exc:
                 raise LabError(f"场景配置无效：{exc}", code="bad_scene") from exc
             self.scene = scene
+            self._base_scene = SceneSpec.from_dict(scene.to_dict())
             self.engine.rebuild_scene(scene)
+            self.task_tracker.reset(self.engine.sim.snapshot())
             return self.scene.to_dict()
 
     def load_preset(self, name: str) -> dict[str, Any]:
@@ -420,9 +530,104 @@ class Laboratory:
             except KeyError as exc:
                 raise LabError(str(exc), code="unknown_preset") from exc
             self.scene = scene
+            self._base_scene = SceneSpec.from_dict(scene.to_dict())
             self.engine.rebuild_scene(scene)
+            self.task_tracker.reset(self.engine.sim.snapshot())
             self.db.log("info", "scene", f"加载场景预设 {name}")
             return self.scene.to_dict()
+
+    # --------------------------------------------------------------- 任务引擎
+    def evaluate_task(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
+        snap = snapshot if snapshot is not None else self.engine.sim.snapshot()
+        return TaskEvaluator.evaluate(snap, self.scene, self.task_tracker)
+
+    def task_status(self) -> dict[str, Any]:
+        snap = self.engine.sim.snapshot()
+        ev = TaskEvaluator.evaluate(snap, self.scene, self.task_tracker)
+        return {
+            "scene": self.scene.name,
+            "seed": self.scene.seed,
+            "task": self.scene.task,
+            "eval": ev,
+            "tracker": self.task_tracker.stats(),
+        }
+
+    def set_task_spec(self, spec: dict[str, Any] | None) -> dict[str, Any]:
+        with self.lock:
+            self._ensure_scene_mutable()
+            if spec is None:
+                task_dict = None
+            else:
+                try:
+                    task_dict = TaskSpec.from_dict(spec).to_dict()
+                except Exception as exc:
+                    raise LabError(f"任务规格无效：{exc}", code="bad_task") from exc
+            self.scene.task = task_dict
+            self.engine.sim.scene.task = task_dict
+            self._base_scene.task = task_dict
+            self.task_tracker.reset(self.engine.sim.snapshot())
+            return self.task_status()
+
+    def reset_task(
+        self,
+        *,
+        seed: int | None = None,
+        randomize: bool = False,
+        object_jitter_xy: float | None = None,
+        zone_jitter_xy: float | None = None,
+    ) -> dict[str, Any]:
+        """按可复现的 seed 与扰动条件重置场景、物体、目标区、机械臂及任务追踪器。"""
+        with self.lock:
+            self._ensure_scene_mutable()
+            mat_scene = materialize_scene(
+                self._base_scene,
+                seed=seed,
+                randomize=bool(randomize),
+                object_jitter_xy=object_jitter_xy,
+                zone_jitter_xy=zone_jitter_xy,
+            )
+            cur_obj_ids = [o.object_id for o in self.engine.sim.scene.objects]
+            new_obj_ids = [o.object_id for o in mat_scene.objects]
+            cur_fix_ids = [f.fixture_id for f in self.engine.sim.scene.fixtures]
+            new_fix_ids = [f.fixture_id for f in mat_scene.fixtures]
+            prev_zones = [
+                (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
+                for z in self.engine.sim.scene.zones
+            ]
+            new_zones = [
+                (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
+                for z in mat_scene.zones
+            ]
+            zones_changed = prev_zones != new_zones
+            can_hot_reset = (
+                cur_obj_ids == new_obj_ids
+                and cur_fix_ids == new_fix_ids
+                and len(self.engine.sim.scene.zones) == len(mat_scene.zones)
+            )
+            self.scene = mat_scene
+            if can_hot_reset:
+                self.engine.controller.stop()
+                with self.engine.sim.lock:
+                    self.engine.sim.scene = mat_scene
+                    for idx, z in enumerate(mat_scene.zones):
+                        self.engine.sim.update_zone(idx, z.pos, z.radius)
+                    self.engine.sim.reset(keep_objects=True)
+                grip_init = None
+                if isinstance(mat_scene.task, dict) and isinstance(mat_scene.task.get("init"), dict):
+                    grip_init = mat_scene.task["init"].get("gripper_open_m")
+                self.engine.controller.gripper_target_m = (
+                    float(grip_init) if grip_init is not None else self.engine.controller.max_gripper_open_m
+                )
+                if zones_changed:
+                    self.engine.notify_scene_updated()
+            else:
+                self.engine.rebuild_scene(mat_scene)
+            self._grasp_check = None
+            self.task_tracker.reset(self.engine.sim.snapshot())
+            return {
+                "scene": self.scene.to_dict(),
+                "task": self.task_status(),
+            }
 
     @staticmethod
     def _finite_float(val: Any, name: str) -> float:
@@ -518,6 +723,117 @@ class Laboratory:
         self._last_vision = {"camera": camera, "count": len(out),
                             "detections": out, "ts": time.time()}
         return out
+
+    def detect_multiview(
+        self,
+        color: str | None = None,
+        shape: str | None = None,
+        *,
+        cameras: list[str] | tuple[str, ...] | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        compensate_oblique: bool = True,
+        allow_active_scan: bool = False,
+    ) -> dict[str, Any]:
+        """多视角目标检测：按 top_cam -> side_cam -> wrist_cam 依次排查遮挡盲区。
+
+        - 俯视相机被遮挡时自动切侧视/腕部相机，并返回 ``camera_used`` 与 ``fallback_reason``；
+        - 斜视角下自动沿相机水平视线补偿表面到物体中心的半宽偏移（保留 ``pos_world_raw`` 供溯源），
+          且若因斜视投影导致形状误判，可按颜色放宽匹配并标注 ``shape_relaxed=True``。
+        """
+        if not self._vision_available():
+            raise LabError("视觉模块不可用（OpenCV 或 app.vision 未就绪）", code="vision_unavailable")
+        cam_order = list(cameras) if cameras else ["top_cam", "side_cam", "wrist_cam"]
+        det_impl = self._detector()
+        tried: list[dict[str, Any]] = []
+        fallback_reason: str | None = None
+
+        def _scan_camera(cam_name: str) -> tuple[list[dict[str, Any]], bool]:
+            frame = self.capture_rgbd(cam_name, width, height)
+            snap = self.engine.sim.snapshot()
+            raw_dets = det_impl.detect(
+                frame["rgb"], frame["depth"], frame["intrinsics"],
+                frame["cam_pos"], frame["cam_rot"],
+                ignore_world_points=[snap["tcp"]["pos"]],
+            )
+            items = [d.to_dict() if hasattr(d, "to_dict") else dict(d) for d in raw_dets]
+            filtered = items
+            if color:
+                filtered = [d for d in filtered if d.get("color") == color]
+            relaxed = False
+            if shape:
+                exact = [d for d in filtered if d.get("shape") == shape]
+                if exact:
+                    filtered = exact
+                elif cam_name != "top_cam" and color and filtered:
+                    # 斜视相机下立方体前/顶两面深度梯度易触发穹顶判据，放宽形状约束并显式标注
+                    relaxed = True
+                else:
+                    filtered = []
+
+            if compensate_oblique and cam_name != "top_cam" and filtered:
+                cam_pos = np.asarray(frame["cam_pos"], dtype=np.float64).reshape(3)
+                for item in filtered:
+                    pw = np.asarray(item["pos_world"], dtype=np.float64).reshape(3)
+                    item["pos_world_raw"] = [round(float(v), 6) for v in pw]
+                    ray_xy = pw[:2] - cam_pos[:2]
+                    norm_xy = float(np.linalg.norm(ray_xy))
+                    if norm_xy > 1e-4:
+                        # 沿相机水平视线方向向物体内部补偿约 12 mm（标准 40 mm 物体的前棱到中心偏移）
+                        pw_comp = pw.copy()
+                        pw_comp[:2] = pw[:2] + (ray_xy / norm_xy) * 0.012
+                        item["pos_world"] = [round(float(v), 6) for v in pw_comp]
+                        item["pos_base"] = [round(float(v), 6) for v in pw_comp]
+                        item["oblique_compensated"] = True
+            return filtered, relaxed
+
+        for idx, cam_name in enumerate(cam_order):
+            if cam_name == "wrist_cam" and allow_active_scan and idx > 0:
+                # 主动将腕部相机移到前方中低扫描位姿以窥视遮挡棚下方
+                scan_quat = self._tool_down_quat()
+                ik_scan = self.engine.kin.ik(
+                    np.array([0.34, 0.0, 0.22], dtype=np.float64),
+                    target_quat=scan_quat,
+                    q_seed=self.engine.sim.joint_positions(),
+                )
+                if ik_scan.ok and not self.engine.kin.is_state_colliding(ik_scan.q):
+                    self.move_j(ik_scan.q, speed=1.0, label="多视角：腕部主动扫描位姿")
+                    self.engine.controller.wait_motion(timeout=15)
+                    time.sleep(0.15)
+            try:
+                found, relaxed = _scan_camera(cam_name)
+            except Exception as exc:
+                tried.append({"camera": cam_name, "count": 0, "error": str(exc)})
+                continue
+            tried.append({"camera": cam_name, "count": len(found), "shape_relaxed": relaxed})
+            if found:
+                if idx > 0:
+                    fallback_reason = f"{cam_order[0]} 未检出目标（可能被遮挡），已自动切换至 {cam_name}"
+                    self.engine.log("info", "vision", fallback_reason)
+                self.stats["detections"] += 1
+                self.medals.award("first_detect")
+                self._last_vision = {
+                    "camera": cam_name,
+                    "count": len(found),
+                    "detections": found,
+                    "fallback_reason": fallback_reason,
+                    "ts": time.time(),
+                }
+                return {
+                    "detections": found,
+                    "camera_used": cam_name,
+                    "tried_cameras": tried,
+                    "fallback_reason": fallback_reason,
+                    "shape_relaxed": relaxed,
+                }
+
+        return {
+            "detections": [],
+            "camera_used": None,
+            "tried_cameras": tried,
+            "fallback_reason": "所有候选视角均未检出目标",
+            "shape_relaxed": False,
+        }
 
     def vision_capture(self, camera: str = "top_cam", width: int | None = None,
                        height: int | None = None, detect: bool = True,
@@ -692,13 +1008,23 @@ class Laboratory:
 
     def vision_pick(self, color: str | None = None, shape: str | None = None,
                     approach_h: float = 0.12, grasp_depth: float = 0.012,
-                    camera: str = "top_cam", hint_xy=None) -> dict[str, Any]:
+                    camera: str = "top_cam", hint_xy=None, *,
+                    multiview: bool = False, lift_h: float = 0.10,
+                    grasp_z_offset: float = 0.0, avoid_obstacles: bool = False) -> dict[str, Any]:
         """视觉引导抓取：真实图像 → 识别 → 三维定位 → IK → 接近 → 夹取 → 抬升 → 校验。
 
         hint_xy：可选的期望位置（米），在多个同色同形检测中挑选最接近的一个；
         识别本身仍完全来自 RGB-D 图像，hint 只用于消除歧义。
         """
-        dets = self.detect(color=color, shape=shape, camera=camera)
+        camera_used = camera
+        fallback_reason: str | None = None
+        if multiview:
+            mv = self.detect_multiview(color=color, shape=shape)
+            dets = mv["detections"]
+            camera_used = mv["camera_used"] or camera
+            fallback_reason = mv.get("fallback_reason")
+        else:
+            dets = self.detect(color=color, shape=shape, camera=camera)
         if not dets and hint_xy is None:
             raise LabError(f"视觉未找到目标（颜色={color}, 形状={shape}）", code="not_found")
         if not dets:
@@ -718,7 +1044,7 @@ class Laboratory:
         if obj is not None:
             half_h = obj.half_height()
         center_z = float(pos_world[2])
-        grasp_z = max(0.02, center_z)
+        grasp_z = max(0.02, center_z + float(grasp_z_offset))
         down_quat = self._tool_down_quat()
         self.engine.controller.gripper_open()
         pre_pos = [float(pos_world[0]), float(pos_world[1]), float(grasp_z + approach_h)]
@@ -734,14 +1060,19 @@ class Laboratory:
             try:
                 self.move_l(pre_pos, quat=down_quat, speed=0.12, label="视觉抓取：移动到目标上方")
             except LabError as exc:
-                if exc.code not in ("joint_discontinuity", "cartesian_ik_failed"):
+                if exc.code not in ("joint_discontinuity", "cartesian_ik_failed", "collision_detected"):
                     raise
-                # 长距离接近时笛卡尔规划可能遇到 IK 分支切换：退化为关节空间移动
-                ik_go = self.engine.kin.ik(np.array(pre_pos), target_quat=down_quat,
-                                           q_seed=self.engine.sim.joint_positions())
-                if not ik_go.ok:
-                    raise
-                self.move_j(ik_go.q, speed=0.9, label="视觉抓取：关节空间移动到目标上方")
+                if avoid_obstacles or exc.code == "collision_detected":
+                    self.plan_collision_free(position=pre_pos, quat=down_quat, speed=0.9,
+                                             label="视觉抓取：避障移动到目标上方")
+                    self.execute_last_plan()
+                else:
+                    # 长距离接近时笛卡尔规划可能遇到 IK 分支切换：退化为关节空间移动
+                    ik_go = self.engine.kin.ik(np.array(pre_pos), target_quat=down_quat,
+                                               q_seed=self.engine.sim.joint_positions())
+                    if not ik_go.ok:
+                        raise
+                    self.move_j(ik_go.q, speed=0.9, label="视觉抓取：关节空间移动到目标上方")
             self.engine.controller.wait_motion(timeout=25)
             log.append("已到达目标上方")
             self.move_l(down_pos, quat=down_quat, speed=0.05, label="视觉抓取：下降到抓取高度")
@@ -750,7 +1081,7 @@ class Laboratory:
             self.gripper_close()
             time.sleep(0.5)
             grasp = self.engine.sim.grasp_state()
-            lift_pos = [float(pos_world[0]), float(pos_world[1]), float(grasp_z + 0.10)]
+            lift_pos = [float(pos_world[0]), float(pos_world[1]), float(grasp_z + float(lift_h))]
             self.move_l(lift_pos, quat=down_quat, speed=0.06, label="视觉抓取：抬升")
             self.engine.controller.wait_motion(timeout=20)
             log.append("已抬升")
@@ -777,8 +1108,14 @@ class Laboratory:
             self.stats["vision_grasps"] += 1
             self.medals.award("first_grasp")
             self.medals.award("first_vision_grasp")
-        self._last_pick = {"target": target, "object": obj.to_dict() if obj else None,
-                          "grasp_check": self._grasp_check, "log": log}
+        self._last_pick = {
+            "target": target,
+            "object": obj.to_dict() if obj else None,
+            "grasp_check": self._grasp_check,
+            "log": log,
+            "camera_used": camera_used,
+            "fallback_reason": fallback_reason,
+        }
         return self._last_pick
 
     def _match_object(self, det: dict[str, Any]) -> ObjectSpec | None:
@@ -909,24 +1246,70 @@ class Laboratory:
             pass
         return {"deleted": demo_id}
 
+    def collect_demos(
+        self,
+        task: str = "pick_place",
+        *,
+        n_episodes: int = 20,
+        base_seed: int = 0,
+        randomize: bool = True,
+        object_jitter_xy: float | None = None,
+        zone_jitter_xy: float | None = None,
+    ) -> dict[str, Any]:
+        """批量采集多条带随机初始条件的专家示教（严格经 TaskEvaluator 校验后入库）。"""
+        from .learning.demo_collector import collect_demonstrations
+        with self.lock:
+            self._ensure_scene_mutable()
+        try:
+            res = collect_demonstrations(
+                self,
+                task=task,
+                n_episodes=n_episodes,
+                base_seed=base_seed,
+                randomize=randomize,
+                object_jitter_xy=object_jitter_xy,
+                zone_jitter_xy=zone_jitter_xy,
+            )
+        except ValueError as exc:
+            raise LabError(str(exc), code="bad_argument") from exc
+        self.db.log(
+            "info",
+            "demo",
+            f"批量采集示教完成：{task} 成功 {res['collected']}/{res['requested']} 回合，共 {res['total_frames']} 帧",
+        )
+        return res
+
     # ------------------------------------------------------------- 训练
     def training_start(self, demo_ids: list[int], config: dict[str, Any] | None = None) -> dict[str, Any]:
         if not self._learning_available():
             raise LabError("PyTorch 或 app.learning 不可用，无法训练", code="learning_unavailable")
-        from .learning.trainer import BCTrainer
+        from .learning.trainer import BCTrainer, RECOMMENDED_BC_CONFIG
         if self._trainer is not None and self._trainer.status().get("state") == "running":
             raise LabError("已有训练在进行中", code="busy")
         demos = [d for d in self.db.list_demonstrations(limit=1000) if d["id"] in demo_ids]
         if not demos:
             raise LabError("没有可用的示教数据（请先采集并保存示教）", code="no_data")
         paths = [d["file_path"] for d in demos]
-        cfg = dict(config or {})
-        cfg.setdefault("epochs", 30)
-        cfg.setdefault("batch_size", 64)
-        cfg.setdefault("lr", 1e-3)
-        cfg.setdefault("val_ratio", 0.2)
-        cfg.setdefault("hidden", [256, 256])
-        cfg.setdefault("seed", 0)
+        raw_cfg = dict(config or {})
+        cfg = dict(RECOMMENDED_BC_CONFIG)
+        cfg["hidden"] = list(cfg["hidden"])
+        cfg.update(raw_cfg)
+        # 若调用方显式指定 proprio/raw 或示教场景缺少目标区，自动避免 task_state 缺目标区失败
+        if "obs_mode" not in raw_cfg:
+            has_task_context = all(
+                isinstance(d.get("scene"), dict)
+                and bool(d["scene"].get("objects"))
+                and bool(d["scene"].get("zones"))
+                for d in demos
+            )
+            if not has_task_context:
+                cfg["obs_mode"] = "proprio"
+        if raw_cfg.get("obs_mode") == "proprio" and "action_mode" not in raw_cfg:
+            cfg["action_mode"] = "raw"
+        if cfg.get("action_mode") == "raw" and "normalize_actions" not in raw_cfg:
+            cfg["normalize_actions"] = False
+            cfg["filter_idle"] = False
+            cfg["stride"] = 1
         run_id = self.db.start_training({"config": cfg, "demo_ids": demo_ids})
         self._trainer = BCTrainer(paths, cfg, on_progress=self._on_training_progress)
         self._trainer._run_id = run_id
@@ -934,7 +1317,12 @@ class Laboratory:
         self._trainer._config_snapshot = dict(cfg)
         self._trainer.start()
         self.stats["trains"] += 1
-        self.db.log("info", "training", f"开始行为克隆训练：{len(paths)} 段示教，{cfg['epochs']} epochs")
+        self.db.log(
+            "info",
+            "training",
+            f"开始行为克隆训练：{len(paths)} 段示教，{cfg['epochs']} epochs"
+            f"（obs={cfg.get('obs_mode')}, act={cfg.get('action_mode')}）",
+        )
         return {"run_id": run_id, "demo_count": len(paths), "config": cfg}
 
     def _on_training_progress(self, payload: dict[str, Any]) -> None:
@@ -1026,6 +1414,10 @@ class Laboratory:
             name=Path(model_path).stem, path=model_path, kind="bc",
             meta={"config": getattr(self._trainer, "_config_snapshot", None),
                   "obs_dim": result.get("obs_dim"), "act_dim": result.get("act_dim"),
+                  "obs_mode": result.get("obs_mode"), "action_mode": result.get("action_mode"),
+                  "policy_hz": result.get("policy_hz"),
+                  "split_info": result.get("split_info"),
+                  "best_val_loss": result.get("best_val_loss"),
                   "n_train": result.get("n_train"), "n_val": result.get("n_val"),
                   "curve_points": len(curve),
                   "demo_ids": list(getattr(self._trainer, "demo_ids", []) or [])},
@@ -1051,8 +1443,8 @@ class Laboratory:
 
     # ------------------------------------------------------------- 强化学习
     RL_TASKS = [
-        {"id": "reach", "name": "末端到达", "desc": "随机目标点，PPO 学习六关节增量控制使 TCP 到达目标（1.5 cm 内）"},
-        {"id": "push", "name": "物体推动", "desc": "把立方体推到随机目标区（3 cm 内），PPO 学习推动策略"},
+        {"id": "reach", "name": "末端到达", "desc": "随机目标点，PPO（含观测归一化与超时自举）学习六关节增量控制使 TCP 到达目标（2 cm 内）"},
+        {"id": "push", "name": "物体推动", "desc": "把立方体推到随机目标区（3 cm 内），PPO 通过 3D 背后推点塑形与 TCP 增量雅可比控制完成真实物理推动"},
     ]
 
     def rl_tasks(self) -> list[dict[str, Any]]:
@@ -1060,25 +1452,31 @@ class Laboratory:
 
     def rl_start(self, task: str = "reach", config: dict[str, Any] | None = None,
                  seed: int = 0) -> dict[str, Any]:
-        from .learning.rl import OBS_DIM, RECOMMENDED_CONFIG, RLTrainer
+        from .learning.rl import OBS_DIM, RECOMMENDED_CONFIGS, RLTrainer
         if task not in OBS_DIM:
             raise LabError(f"未知 RL 任务：{task}（可选 {sorted(OBS_DIM)}）", code="unknown_task")
         if self._rl is not None and self._rl.state == "running":
             raise LabError("强化学习训练已在运行", code="busy")
-        rec = dict(RECOMMENDED_CONFIG)
-        cfg = dict(config or {})
-        # 默认采用实测能收敛的推荐配置；显式传入的字段优先
-        if "env" not in cfg:
-            cfg["env"] = dict(rec.get("env") or {})
-        for key in ("lr", "lr_final_scale", "entropy_coef"):
-            if key not in cfg and key in rec:
-                cfg[key] = rec[key]
-        cfg.setdefault("total_updates", int(rec.get("total_updates", 600)))
+        rec = dict(RECOMMENDED_CONFIGS[task])
+        user_cfg = dict(config or {})
+        cfg = dict(rec)
+        # 深度合并 env 字典：保留该任务推荐的动作空间/观测版本/塑形设置，用户显式传入的字段优先
+        merged_env = dict(rec.get("env") or {})
+        if isinstance(user_cfg.get("env"), dict):
+            merged_env.update(user_cfg["env"])
+        cfg.update({k: v for k, v in user_cfg.items() if k != "env"})
+        cfg["env"] = merged_env
         trainer = RLTrainer(task=task, config=cfg, seed=int(seed))
         self._rl = trainer
         self._rl_commit_cache = None
         trainer.start()
-        self.db.log("info", "rl", f"开始强化学习训练：{task}（{trainer.config.get('total_updates')} updates）")
+        self.db.log(
+            "info",
+            "rl",
+            f"开始强化学习训练：{task}（{trainer.config.get('total_updates')} updates, "
+            f"action_mode={merged_env.get('action_mode', 'joint_delta')}, "
+            f"obs_version={merged_env.get('obs_version', 'v1')}）",
+        )
         return trainer.status()
 
     def rl_status(self) -> dict[str, Any]:
@@ -1108,10 +1506,16 @@ class Laboratory:
             return self._rl_commit_cache
         st = self._rl.status()
         ev = res.get("eval") or {}
+        env_meta = (res.get("config") or {}).get("env") or {}
         model_id = self.db.add_model(
             name=Path(model_path).stem, path=str(model_path), kind="rl",
             meta={"task": res.get("task"), "obs_dim": st.get("obs_dim"),
-                  "act_dim": st.get("act_dim"), "curve_points": len(res.get("curve", [])),
+                  "act_dim": st.get("act_dim"),
+                  "action_mode": env_meta.get("action_mode", "joint_delta"),
+                  "obs_version": env_meta.get("obs_version", "v1"),
+                  "action_repeat": env_meta.get("action_repeat", 1),
+                  "eval_seed": ev.get("eval_seed"),
+                  "curve_points": len(res.get("curve", [])),
                   "eval": ev, "config": res.get("config")},
             epochs=int(st.get("update", 0)),
         )
@@ -1133,76 +1537,300 @@ class Laboratory:
         self._rl_commit_cache = out
         return out
 
-    def rl_infer(self, model_id: int | None = None, episodes: int = 10) -> dict[str, Any]:
-        """加载已登记的 RL 模型，在 RLEnv 里真跑若干个新回合评估（不是读缓存）。"""
+    def rl_infer(
+        self,
+        model_id: int | None = None,
+        episodes: int = 10,
+        eval_seed: int | None = None,
+        *,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        """加载已登记的 RL 模型，在 RLEnv 里真跑若干个新回合评估（支持固定 eval_seed 确定性复测）。"""
         from .learning.rl import RLEnv, evaluate_policy, load_policy
-        rec = self._rl_policy_record(model_id)
+        rec = self._rl_policy_record(model_id, task=task)
         policy = load_policy(rec["path"])
-        env = RLEnv(task=str((rec.get("meta") or {}).get("task", "reach")),
-                    config={"max_episode_steps": 400}, seed=int(time.time()) % 100000)
-        result = evaluate_policy(env, lambda obs: policy.act(obs), episodes=max(1, min(int(episodes), 50)))
+        eff_task = str(policy.task or (rec.get("meta") or {}).get("task", "reach"))
+        env_cfg = dict(policy.env_config) if policy.env_config else {"max_episode_steps": 400}
+        env_cfg.setdefault("action_mode", policy.action_mode)
+        env_cfg.setdefault("obs_version", policy.obs_version)
+        env_cfg.setdefault("action_repeat", policy.action_repeat)
+        init_seed = int(eval_seed) if eval_seed is not None else int(time.time_ns() & 0xFFFFFFFF)
+        env = RLEnv(task=eff_task, config=env_cfg, seed=init_seed)
+        result = evaluate_policy(
+            env,
+            lambda obs: policy.act(obs),
+            episodes=max(1, min(int(episodes), 50)),
+            eval_seed=int(eval_seed) if eval_seed is not None else None,
+        )
         self.stats["inferences"] += 1
         self.db.add_benchmark(f"rl_eval_{env.task}", bool(result.get("success_rate", 0.0) > 0.5),
-                              float(result.get("mean_length", 0.0)) * 0.01, None,
-                              {"eval": result, "model_id": rec["id"]})
+                              float(result.get("mean_length", 0.0)) * 0.01 * env.action_repeat, None,
+                              {"eval": result, "model_id": rec["id"], "eval_seed": eval_seed})
         self.db.log("info", "rl", f"RL 模型 {rec['name']} 评估：成功率 {result.get('success_rate')}")
-        return {"model_id": rec["id"], "model": rec["name"], "task": env.task, "eval": result}
+        return {
+            "model_id": rec["id"],
+            "model": rec["name"],
+            "task": env.task,
+            "action_mode": env.action_mode,
+            "obs_version": env.obs_version,
+            "eval_seed": eval_seed,
+            "eval": result,
+        }
 
-    def _rl_policy_record(self, model_id: int | None = None) -> dict[str, Any]:
+    def _rl_policy_record(
+        self,
+        model_id: int | None = None,
+        *,
+        task: str | None = None,
+    ) -> dict[str, Any]:
         rec = None
         if model_id is not None:
             rec = self.db.get_model(int(model_id))
         else:
-            rec = next((m for m in self.db.list_models(limit=500) if m.get("kind") == "rl"), None)
+            rl_models = [m for m in self.db.list_models(limit=500) if m.get("kind") == "rl"]
+            if task:
+                rec = next(
+                    (m for m in rl_models if str((m.get("meta") or {}).get("task", "")) == str(task)),
+                    None,
+                )
+                if rec is None:
+                    raise LabError(
+                        f"模型库里还没有 {task} 任务的 RL 模型（请先训练并保存）",
+                        code="not_found",
+                    )
+            else:
+                rec = rl_models[0] if rl_models else None
         if rec is None:
             raise LabError("模型库里还没有 RL 模型（先用 /api/rl/commit 保存）", code="not_found")
         if not Path(rec["path"]).exists():
             raise LabError(f"RL 模型文件不存在：{rec['path']}", code="not_found")
         return rec
 
-    def rl_play(self, model_id: int | None = None, steps: int = 500,
-                record: bool = True) -> dict[str, Any]:
-        """把 RL 策略接到实时 MuJoCo 仿真上：机械臂在 3D 视图里真实地追随机目标点。
+    def rl_play(
+        self,
+        model_id: int | None = None,
+        steps: int | None = None,
+        record: bool = True,
+        *,
+        seed: int | None = None,
+        realtime: bool = True,
+        task: str | None = None,
+    ) -> dict[str, Any]:
+        """把 RL 策略接到实时 MuJoCo 仿真上：支持 reach（末端追随机目标）与 push（实时推物到目标区）。
 
-        观测来自实时 snapshot（observation_from_snapshot），动作为关节增量，
-        成功判定与训练一致：TCP 到目标 ≤ 2 cm。全程记录回放帧供训练回放页查看。
+        观测来自实时 snapshot（observation_from_snapshot，按检查点 obs_version 对齐），
+        动作按检查点 action_mode（joint_delta 6 轴 / ee_delta 3 维雅可比 DLS）真实下发到 6 轴执行器。
         """
-        from .learning.rl import observation_from_snapshot, load_policy
-        rec = self._rl_policy_record(model_id)
-        task = str((rec.get("meta") or {}).get("task", "reach"))
-        if task != "reach":
-            raise LabError(f"实时演示目前只支持 reach（模型任务是 {task}）", code="unsupported")
+        import mujoco
+        from .learning.rl import (
+            ACT_DIM,
+            EE_WORKSPACE_HIGH,
+            EE_WORKSPACE_LOW,
+            GRIPPER_OPEN_M,
+            JOINT_HIGH,
+            JOINT_LOW,
+            PUSH_GOAL_HIGH,
+            PUSH_GOAL_LOW,
+            PUSH_GOAL_RADIUS,
+            PUSH_MIN_OBJECT_GOAL_DIST,
+            PUSH_OBJECT_HIGH,
+            PUSH_OBJECT_LOW,
+            ee_delta_joint_target,
+            load_policy,
+            observation_from_snapshot,
+        )
+        from .simulation.model_builder import FINGER_CLOSED, JOINT_NAMES
+        from .simulation.simulator import MAX_CTRL_STEP
+
+        rec = self._rl_policy_record(model_id, task=task)
         policy = load_policy(rec["path"])
-        snap = self.engine.sim.snapshot()
-        tcp0 = np.asarray(snap["tcp"]["pos"], dtype=np.float64)
-        rng = np.random.default_rng(int(time.time()) % 100000)
-        target = np.array([float(rng.uniform(0.28, 0.50)), float(rng.uniform(-0.18, 0.18)),
-                           float(rng.uniform(0.12, 0.26))])
+        eff_task = str(policy.task or (rec.get("meta") or {}).get("task", "reach"))
+        if eff_task not in ("reach", "push"):
+            raise LabError(f"不支持的 RL 任务：{eff_task}", code="unsupported")
+
+        env_cfg = dict(policy.env_config or {})
+        action_mode = str(policy.action_mode or env_cfg.get("action_mode", "joint_delta"))
+        obs_version = str(policy.obs_version or env_cfg.get("obs_version", "v1"))
+        action_repeat = max(1, int(policy.action_repeat or env_cfg.get("action_repeat", 1)))
+        action_scale = float(env_cfg.get("action_scale", 0.08))
+        ee_scale = float(env_cfg.get("ee_action_scale", 0.025))
+        ee_damping = float(env_cfg.get("ee_damping", 0.04))
+        ee_rot_weight = float(env_cfg.get("ee_rot_weight", 0.4))
+        ee_rot_gain = float(env_cfg.get("ee_rot_gain", 0.6))
+        ee_lo = np.asarray(env_cfg.get("ee_workspace_low", EE_WORKSPACE_LOW), dtype=np.float64)
+        ee_hi = np.asarray(env_cfg.get("ee_workspace_high", EE_WORKSPACE_HIGH), dtype=np.float64)
+        slew_limit = float(env_cfg.get("slew_limit", MAX_CTRL_STEP))
+
+        rng = np.random.default_rng(int(seed) if seed is not None else int(time.time_ns() & 0xFFFFFFFF))
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理或演示在进行中", code="conflict")
         if self.engine.controller.is_moving():
             self.engine.controller.stop()
+
+        if eff_task == "push":
+            if self.scene.name != "push_goal" or not self.scene.objects or not self.scene.zones:
+                self.load_preset("push_goal")
+
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理或演示在进行中", code="conflict")
+            self._inferring = True
         was_paused = bool(self.engine.sim.paused)
         self.engine.sim.set_paused(True)
-        frames: list[dict[str, Any]] = []
-        max_steps = max(50, min(int(steps), 1500))
-        steps_run = 0
-        success = False
-        final_dist = float(np.linalg.norm(tcp0 - target))
-        t_sim0 = float(self.engine.sim.snapshot()["sim_time"])
-        t0 = time.time()
-        self.engine.set_debug_marker("rl_target", target.tolist())
+        sim = self.engine.sim
+
         try:
+            # 采样目标与初始化状态
+            if eff_task == "push":
+                lo_o = np.asarray(env_cfg.get("push_object_low", PUSH_OBJECT_LOW), dtype=np.float64)
+                hi_o = np.asarray(env_cfg.get("push_object_high", PUSH_OBJECT_HIGH), dtype=np.float64)
+                lo_g = np.asarray(env_cfg.get("push_goal_low", PUSH_GOAL_LOW), dtype=np.float64)
+                hi_g = np.asarray(env_cfg.get("push_goal_high", PUSH_GOAL_HIGH), dtype=np.float64)
+                min_dist = float(env_cfg.get("push_min_object_goal_dist", PUSH_MIN_OBJECT_GOAL_DIST))
+                goal_radius = float(env_cfg.get("push_goal_radius", PUSH_GOAL_RADIUS))
+                obj_xy = lo_o.copy()
+                goal_xy = hi_g.copy()
+                for _ in range(200):
+                    cand_o = rng.uniform(lo_o, hi_o)
+                    cand_g = rng.uniform(lo_g, hi_g)
+                    if abs(float(cand_o[0]) - 0.364) < 0.075 and abs(float(cand_o[1])) < 0.075:
+                        continue
+                    obj_xy, goal_xy = cand_o, cand_g
+                    if float(np.linalg.norm(cand_g - cand_o)) >= min_dist:
+                        break
+                sim.reset(keep_objects=True)
+                obj0 = self.scene.objects[0]
+                sim.set_object_pose(obj0.object_id, (float(obj_xy[0]), float(obj_xy[1]), obj0.half_height()))
+                new_zone_pos = (float(goal_xy[0]), float(goal_xy[1]), 0.0015)
+                sim.update_zone(0, new_zone_pos, radius=goal_radius)
+                if self.scene.zones:
+                    self.scene.zones[0].pos = new_zone_pos
+                    self.scene.zones[0].radius = float(goal_radius)
+                # 同步闭合夹爪（qpos + qvel=0 + ctrl + mj_forward）
+                fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
+                fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
+                if fl_id >= 0 and fr_id >= 0:
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = FINGER_CLOSED
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = FINGER_CLOSED
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
+                sim.set_gripper_opening(0.0)
+                mujoco.mj_forward(sim.model, sim.data)
+                self.task_tracker.reset(sim.snapshot())
+                self.engine.notify_scene_updated()
+                target = np.array([float(goal_xy[0]), float(goal_xy[1]), 0.0], dtype=np.float64)
+                success_tol = float(env_cfg.get("push_success_m", 0.03))
+                grip_cmd = 0.0
+            else:
+                # reach 训练时夹爪恒为张开状态；同步张开两指，避免此前跑过 push/闭合后触发观测分布偏移
+                fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
+                fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
+                if fl_id >= 0 and fr_id >= 0:
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = 0.0
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
+                sim.set_gripper_opening(GRIPPER_OPEN_M)
+                mujoco.mj_forward(sim.model, sim.data)
+                cur_tcp = np.asarray(sim.snapshot()["tcp"]["pos"], dtype=np.float64)
+                target = None
+                best_dist = -1.0
+                for _ in range(64):
+                    cand = np.array([
+                        float(rng.uniform(0.28, 0.50)),
+                        float(rng.uniform(-0.18, 0.18)),
+                        float(rng.uniform(0.12, 0.26)),
+                    ], dtype=np.float64)
+                    d_tcp = float(np.linalg.norm(cand - cur_tcp))
+                    if d_tcp >= 0.10:
+                        target = cand
+                        break
+                    if d_tcp > best_dist:
+                        best_dist = d_tcp
+                        target = cand
+                assert target is not None
+                success_tol = float(env_cfg.get("reach_success_m", 0.02))
+                grip_cmd = GRIPPER_OPEN_M
+
+            # 预查模型索引，供 ee_delta 雅可比控制使用
+            qpos_adr = np.array(
+                [int(sim.model.jnt_qposadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+                 for n in JOINT_NAMES],
+                dtype=np.int64,
+            )
+            dof_adr = np.array(
+                [int(sim.model.jnt_dofadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+                 for n in JOINT_NAMES],
+                dtype=np.int64,
+            )
+            tcp_site_id = int(mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_SITE, "tcp"))
+            jacp = np.zeros((3, sim.model.nv), dtype=np.float64)
+            jacr = np.zeros((3, sim.model.nv), dtype=np.float64)
+
+            snap = sim.snapshot()
+            if eff_task == "push" and snap.get("objects"):
+                final_dist = float(np.linalg.norm(np.asarray(snap["objects"][0]["pos"][:2]) - target[:2]))
+            else:
+                final_dist = float(np.linalg.norm(np.asarray(snap["tcp"]["pos"]) - target))
+
+            frames: list[dict[str, Any]] = []
+            default_cap = int(env_cfg.get("max_episode_steps", 120 if eff_task == "push" else 400))
+            if steps is None:
+                max_steps = max(20, default_cap)
+            else:
+                max_steps = max(20, min(int(steps), max(1500, default_cap)))
+            steps_run = 0
+            success = False
+            t_sim0 = float(snap["sim_time"])
+            t0 = time.time()
+            marker_pos = [float(target[0]), float(target[1]), 0.02 if eff_task == "push" else float(target[2])]
+            self.engine.set_debug_marker("rl_target", marker_pos)
             for i in range(max_steps):
-                snap = self.engine.sim.snapshot()
-                obs = observation_from_snapshot(snap, target, task="reach")
+                snap = sim.snapshot()
+                obs = observation_from_snapshot(snap, target, task=eff_task, obs_version=obs_version)
                 action = np.asarray(policy.act(obs), dtype=np.float64).reshape(-1)
-                q = np.asarray([j["pos"] for j in snap["joints"]], dtype=np.float64)
-                q_target = q + np.clip(action[:6], -1.0, 1.0) * 0.08
-                grip = float(snap["gripper"]["opening_m"])
-                self.engine.controller.apply_direct(q_target, grip)
-                self.engine.sim.step_once(force=True)
+                a_clip = np.clip(action, -1.0, 1.0)
+                q_target = sim.joint_positions()
+
+                if action_mode == "ee_delta":
+                    cur_tcp = np.asarray(sim.data.site_xpos[tcp_site_id], dtype=np.float64)
+                    step_target_tcp = np.clip(cur_tcp + a_clip[:3] * ee_scale, ee_lo, ee_hi)
+                    for _sub in range(action_repeat):
+                        q_target = ee_delta_joint_target(
+                            sim.model,
+                            sim.data,
+                            tcp_site_id,
+                            qpos_adr,
+                            dof_adr,
+                            step_target_tcp,
+                            slew_limit=slew_limit,
+                            damping=ee_damping,
+                            rot_weight=ee_rot_weight,
+                            rot_gain=ee_rot_gain,
+                            jacp=jacp,
+                            jacr=jacr,
+                        )
+                        self.engine.controller.apply_direct(q_target, grip_cmd)
+                        sim.step_once(force=True)
+                else:
+                    for _sub in range(action_repeat):
+                        q_cur = np.asarray(sim.data.qpos[qpos_adr], dtype=np.float64)
+                        prev_t = np.asarray(sim.data.ctrl[:ACT_DIM], dtype=np.float64)
+                        desired = q_cur + a_clip[:ACT_DIM] * action_scale
+                        q_target = np.clip(
+                            prev_t + np.clip(desired - prev_t, -slew_limit, slew_limit),
+                            JOINT_LOW,
+                            JOINT_HIGH,
+                        )
+                        self.engine.controller.apply_direct(q_target, grip_cmd)
+                        sim.step_once(force=True)
+
                 steps_run += 1
-                snap = self.engine.sim.snapshot()
-                if i % 2 == 0:
+                snap = sim.snapshot()
+                if eff_task == "push":
+                    self.task_tracker.update(snap)
+                if action_repeat > 1 or i % 2 == 0:
                     frames.append({
                         "t": round(float(snap["sim_time"]) - t_sim0, 5),
                         "q": [j["pos"] for j in snap["joints"]],
@@ -1210,37 +1838,61 @@ class Laboratory:
                         "tcp": snap["tcp"],
                         "gripper": snap["gripper"]["opening_m"],
                         "action_q": [float(v) for v in q_target],
-                        "action_gripper": grip,
+                        "action_gripper": grip_cmd,
                         "objects": [{"id": o["id"], "name": o["name"], "pos": o["pos"],
                                      "quat": o["quat"]} for o in snap["objects"]],
                         "bodies": snap.get("bodies", []),
                         "obs": [float(v) for v in obs],
                         "model_action": [float(v) for v in action],
                     })
-                tcp = np.asarray(snap["tcp"]["pos"], dtype=np.float64)
-                final_dist = float(np.linalg.norm(tcp - target))
-                if final_dist <= 0.02:
+                if eff_task == "push":
+                    obj_pos = np.asarray(snap["objects"][0]["pos"], dtype=np.float64)
+                    final_dist = float(np.linalg.norm(obj_pos[:2] - target[:2]))
+                else:
+                    tcp = np.asarray(snap["tcp"]["pos"], dtype=np.float64)
+                    final_dist = float(np.linalg.norm(tcp - target))
+                if final_dist <= success_tol:
                     success = True
                     break
-                time.sleep(0.012)   # 让 3D 视图/状态推送跟得上，动作可见
+                if realtime:
+                    time.sleep(0.012 if action_repeat == 1 else 0.025)
+            if realtime and steps_run > 0:
+                time.sleep(0.35)
         finally:
             self.engine.clear_debug_marker("rl_target")
             self.engine.sim.set_paused(was_paused)
+            with self.lock:
+                self._inferring = False
+
         replay = None
         if record and frames:
             replay = self.replays.save(f"RL 实时演示 · {rec['name']}", frames,
-                                       {"model_id": rec["id"], "task": task,
+                                       {"model_id": rec["id"], "task": eff_task,
                                         "target": target.tolist(), "success": success,
                                         "final_distance_m": final_dist})
-        self.db.add_benchmark("rl_play_reach", success, time.time() - t0, final_dist,
+        self.db.add_benchmark(f"rl_play_{eff_task}", success, time.time() - t0, final_dist,
                               {"model_id": rec["id"], "target": target.tolist(),
-                               "steps": steps_run, "replay_id": (replay or {}).get("id")})
+                               "steps": steps_run, "action_mode": action_mode,
+                               "replay_id": (replay or {}).get("id")})
+        err_label = "物体距目标区" if eff_task == "push" else "末端误差"
         self.db.log("info", "rl",
-                    f"RL 实时演示：{'成功' if success else '未达标'}，末端误差 {final_dist * 1000:.1f} mm")
-        return {"model_id": rec["id"], "model": rec["name"], "task": task,
-                "success": success, "final_distance_m": final_dist,
-                "target": target.tolist(), "steps": steps_run,
-                "elapsed_s": time.time() - t0, "replay": replay}
+                    f"RL 实时演示（{eff_task}）：{'成功' if success else '未达标'}，{err_label} {final_dist * 1000:.1f} mm")
+        out: dict[str, Any] = {
+            "model_id": rec["id"],
+            "model": rec["name"],
+            "task": eff_task,
+            "action_mode": action_mode,
+            "obs_version": obs_version,
+            "success": success,
+            "final_distance_m": final_dist,
+            "target": target.tolist(),
+            "steps": steps_run,
+            "elapsed_s": time.time() - t0,
+            "replay": replay,
+        }
+        if eff_task == "push" and snap.get("objects"):
+            out["object_pos"] = list(snap["objects"][0]["pos"])
+        return out
 
     # ------------------------------------------------------------- 模型
     def models(self) -> list[dict[str, Any]]:
@@ -1263,15 +1915,60 @@ class Laboratory:
         self.db.log("info", "model", f"已加载模型 {rec['name']}")
         return {"model_id": model_id, "name": rec["name"], "path": rec["path"],
                 "val_loss": rec.get("val_loss"), "train_loss": rec.get("train_loss"),
-                "obs_dim": getattr(runner, "obs_dim", None), "act_dim": getattr(runner, "act_dim", None)}
+                "obs_dim": getattr(runner, "obs_dim", None), "act_dim": getattr(runner, "act_dim", None),
+                "obs_mode": getattr(runner, "obs_mode", "proprio"),
+                "action_mode": getattr(runner, "action_mode", "raw"),
+                "policy_hz": getattr(runner, "policy_hz", 10.0)}
 
-    def model_infer(self, steps: int = 200, hz: float = 10.0,
-                    model_id: int | None = None, record: bool = True) -> dict[str, Any]:
-        """用加载好的策略真实控制机械臂执行一个回合，并记录逐帧回放数据。
+    def _resolve_policy_goal_and_object(self, runner) -> tuple[list[float] | None, str | None]:
+        binding = getattr(runner, "task_binding", {}) or {}
+        task = self.scene.task if isinstance(self.scene.task, dict) else {}
+        target_obj = task.get("target_object") or binding.get("target_object")
+        target_zone = task.get("target_zone") or binding.get("target_zone")
+        goal_pos: list[float] | None = None
+        if self.scene.zones:
+            chosen = next((z for z in self.scene.zones if z.name == target_zone), self.scene.zones[0])
+            goal_pos = [float(v) for v in chosen.pos]
+        elif binding.get("goal_pos"):
+            goal_pos = [float(v) for v in binding["goal_pos"]]
+        return goal_pos, (str(target_obj) if target_obj else None)
 
-        时间尺度：策略按 ``hz`` 频率给出动作，每个动作保持 ``1/hz`` 秒仿真时间
-        （与 100 Hz 示教数据的时间尺度一致），期间物理照常推进（暂停用 force 步进）。
-        日志与回放的 ``t`` 都是仿真时间，不是墙钟。
+    def _step_policy_interpolated(
+        self,
+        q_target: np.ndarray,
+        grip_target: float,
+        steps_per_action: int,
+        tracker: EpisodeTracker,
+        *,
+        sync_lab_tracker: bool = False,
+    ) -> None:
+        """在每个策略步的物理子步内将执行器目标从当前控制量线性插值到 q_target，消除阶跃过冲。"""
+        sim = self.engine.sim
+        controller = self.engine.controller
+        n_sub = max(1, int(steps_per_action))
+        q_start = sim.current_targets()
+        q_end = np.asarray(q_target, dtype=np.float64).reshape(q_start.shape)
+        for sub in range(1, n_sub + 1):
+            alpha = sub / float(n_sub)
+            q_sub = q_start * (1.0 - alpha) + q_end * alpha
+            controller.apply_direct(q_sub, grip_target)
+            sim.step_once(force=True)
+            sub_snap = sim.snapshot()
+            tracker.update(sub_snap)
+            if sync_lab_tracker:
+                self.task_tracker.update(sub_snap)
+
+    def model_infer(self, steps: int = 200, hz: float | None = None,
+                    model_id: int | None = None, record: bool = True,
+                    *, realtime: bool = True,
+                    reset_before: bool | None = None,
+                    seed: int | None = None) -> dict[str, Any]:
+        """用加载好的策略真实控制机械臂执行一个回合，并以 TaskEvaluator 严格判定任务完成。
+
+        当 ``reset_before=None``（默认）时：
+        - 若策略绑定了任务场景且当前场景无任务目标，自动切到绑定场景并重置；
+        - 若当前任务在推理前已处于 ``satisfied=True``（如刚跑完多回合评测或上次推理成功）
+          或物体已掉离桌面，自动按新随机种子重置到合法初始状态，避免 0 位移假成功。
         """
         if model_id is not None:
             self.model_load(model_id)
@@ -1282,35 +1979,88 @@ class Laboratory:
         with self.lock:
             if self._inferring:
                 raise LabError("已有策略推理在进行中", code="conflict")
+
+        runner = self._loaded_policy["runner"]
+        binding = getattr(runner, "task_binding", {}) or {}
+        bound_preset = binding.get("scene_name")
+        auto_reset = False
+        need_reset = bool(reset_before is True)
+        need_preset_switch = False
+        if reset_before is not False:
+            if bound_preset and bound_preset in PRESETS and self.scene.name != bound_preset:
+                if reset_before is True:
+                    need_preset_switch = True
+                elif reset_before is None and getattr(runner, "obs_mode", "proprio") == "task_state":
+                    need_preset_switch = True
+                    need_reset = True
+            if not need_reset and reset_before is None and self.scene.task:
+                pre_snap = self.engine.sim.snapshot()
+                pre_tracker = EpisodeTracker()
+                pre_tracker.reset(pre_snap)
+                pre_eval = TaskEvaluator.evaluate(pre_snap, self.scene, pre_tracker)
+                any_dropped = any(float(o["pos"][2]) < 0.005 for o in pre_snap.get("objects", []))
+                if pre_eval.get("satisfied") or any_dropped:
+                    need_reset = True
+        if need_preset_switch and bound_preset:
+            self.load_preset(str(bound_preset))
+        if need_reset and self.scene.task:
+            eff_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7FFFFFFF)
+            self.reset_task(seed=eff_seed, randomize=True)
+            for _ in range(15):
+                self.engine.sim.step_once(force=True)
+            auto_reset = True
+
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理在进行中", code="conflict")
             self._inferring = True
         was_paused = False
         sim = self.engine.sim
         try:
-            runner = self._loaded_policy["runner"]
+            eff_hz = float(hz) if hz is not None else float(getattr(runner, "policy_hz", 10.0) or 10.0)
+            goal_pos, target_obj = self._resolve_policy_goal_and_object(runner)
             controller = self.engine.controller
             if controller.is_moving():
                 controller.stop()
             was_paused = bool(sim.paused)
             sim.set_paused(True)
             t_sim0 = float(sim.data.time)
-            init_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
+            snap0 = sim.snapshot()
+            init_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in snap0["objects"]}
             scene_name0 = self.scene.name
             object_count0 = len(self.scene.objects)
             frames: list[dict[str, Any]] = []
             max_z: dict[str, float] = {name: float(p[1][2]) for name, p in init_objects.items()}
-            steps_per_action = max(1, int(round(self.engine.control_hz / max(hz, 1.0))))
-            interval = 1.0 / max(hz, 1.0)
+            tracker = EpisodeTracker()
+            tracker.reset(snap0)
+            self.task_tracker.reset(snap0)
+            steps_per_action = max(1, int(round(self.engine.control_hz / max(eff_hz, 1.0))))
+            interval = 1.0 / max(eff_hz, 1.0)
             t0 = time.time()
             max_steps = max(1, min(int(steps), 2000))
             scene_changed = False
+            satisfied_streak = 0
+            last_task_eval: dict[str, Any] = TaskEvaluator.evaluate(snap0, self.scene, tracker)
+            has_task = bool(last_task_eval.get("has_task"))
+
             for i in range(max_steps):
-                obs = runner.build_obs(sim.snapshot(), runner.joint_names)
+                cur_snap = sim.snapshot()
+                obs = runner.build_obs(
+                    cur_snap,
+                    runner.joint_names,
+                    goal_pos=goal_pos,
+                    target_object_name=target_obj,
+                )
                 action = np.asarray(runner.act(obs), dtype=np.float64).reshape(-1)
                 if action.size < 7:
                     raise LabError(f"策略输出维度不足：{action.shape}", code="bad_model")
-                controller.apply_direct(action[:6], float(action[6]))
-                for _ in range(steps_per_action):
-                    sim.step_once(force=True)
+                q_now = np.asarray([j["pos"] for j in cur_snap["joints"]], dtype=np.float64)
+                q_target, grip_target = runner.decode_action(
+                    action, q_now, max_gripper_m=float(sim.profile.gripper.max_width_m or GRIPPER_OPEN_M)
+                )
+                self._step_policy_interpolated(
+                    q_target, grip_target, steps_per_action, tracker, sync_lab_tracker=True
+                )
                 snap = sim.snapshot()
                 for o in snap["objects"]:
                     if o["name"] in max_z:
@@ -1323,19 +2073,30 @@ class Laboratory:
                     "qd": [j["vel"] for j in snap["joints"]],
                     "tcp": snap["tcp"],
                     "gripper": snap["gripper"]["opening_m"],
-                    "action_q": [float(v) for v in action[:6]],
-                    "action_gripper": float(np.clip(action[6], 0.0, GRIPPER_OPEN_M)),
+                    "action_q": [float(v) for v in q_target],
+                    "action_gripper": float(grip_target),
                     "objects": [{"id": o["id"], "name": o["name"], "pos": o["pos"], "quat": o["quat"]}
                                 for o in snap["objects"]],
                     "bodies": snap.get("bodies", []),
                     "obs": [float(v) for v in obs],
                     "model_action": [float(v) for v in action],
                 })
-                deadline = t0 + interval * (i + 1)
-                remaining = deadline - time.time()
-                if remaining > 0:
-                    time.sleep(remaining)
-            final_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in sim.snapshot()["objects"]}
+                if has_task:
+                    last_task_eval = TaskEvaluator.evaluate(snap, self.scene, tracker)
+                    if last_task_eval.get("satisfied"):
+                        satisfied_streak += 1
+                        if satisfied_streak >= 5:
+                            break
+                    else:
+                        satisfied_streak = 0
+                if realtime:
+                    deadline = t0 + interval * (i + 1)
+                    remaining = deadline - time.time()
+                    if remaining > 0:
+                        time.sleep(remaining)
+
+            final_snap = sim.snapshot()
+            final_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in final_snap["objects"]}
             moved: dict[str, Any] = {}
             lifted: dict[str, Any] = {}
             on_table: dict[str, Any] = {}
@@ -1349,9 +2110,17 @@ class Laboratory:
                     moved[name] = None
                     lifted[name] = None
                     on_table[name] = None
-            lifted_ok = any(v is not None and v > 0.015 and on_table.get(k) is not False
-                            for k, v in lifted.items())
-            success = bool(lifted_ok and not scene_changed)
+
+            last_task_eval = TaskEvaluator.evaluate(final_snap, self.scene, tracker)
+            if last_task_eval.get("has_task"):
+                eval_mode = "task_evaluator"
+                success = bool(last_task_eval["satisfied"] and not scene_changed)
+            else:
+                eval_mode = "heuristic_fallback"
+                lifted_ok = any(v is not None and v > 0.015 and on_table.get(k) is not False
+                                for k, v in lifted.items())
+                success = bool(lifted_ok and not scene_changed)
+
             self.stats["inferences"] += 1
             if success:
                 self.medals.award("first_model_inference")
@@ -1360,22 +2129,25 @@ class Laboratory:
                 replay = self.replays.save(
                     f"策略推理 {self._loaded_policy['model']['name']}", frames,
                     {"model_id": self._loaded_policy["model"]["id"], "success": success,
+                     "eval_mode": eval_mode, "task_eval": last_task_eval,
                      "object_displacement": moved, "object_max_lift": lifted,
-                     "steps": len(frames), "hz": hz, "scene_changed": scene_changed},
+                     "steps": len(frames), "hz": eff_hz, "scene_changed": scene_changed},
                 )
             self.db.log(
                 "info", "inference",
-                f"策略推理完成 success={success} steps={len(frames)}",
+                f"策略推理完成 success={success} ({eval_mode}) steps={len(frames)}",
                 {"displacement": moved, "max_lift": lifted, "on_table": on_table,
+                 "task_eval": last_task_eval, "eval_mode": eval_mode,
                  "scene_changed": scene_changed,
                  "model_id": self._loaded_policy["model"]["id"],
                  "elapsed_s": time.time() - t0},
             )
             if scene_changed:
                 self.db.log("warn", "inference", "推理期间场景被重建，位移统计已标记为失效")
-            return {"steps": len(frames), "success": success, "object_displacement": moved,
-                    "object_max_lift": lifted, "on_table": on_table,
-                    "scene_changed": scene_changed, "replay": replay,
+            return {"steps": len(frames), "success": success, "eval_mode": eval_mode,
+                    "task_eval": last_task_eval, "auto_reset": auto_reset,
+                    "object_displacement": moved, "object_max_lift": lifted,
+                    "on_table": on_table, "scene_changed": scene_changed, "replay": replay,
                     "model": self._loaded_policy["model"]["name"],
                     "sim_duration_s": float(sim.data.time) - t_sim0,
                     "elapsed_s": time.time() - t0}
@@ -1386,6 +2158,153 @@ class Laboratory:
                 pass
             with self.lock:
                 self._inferring = False
+
+    def model_eval(
+        self,
+        model_id: int | None = None,
+        *,
+        episodes: int = 10,
+        eval_seed: int = 1000,
+        randomize: bool = True,
+        max_steps: int = 120,
+        object_jitter_xy: float | None = None,
+        preset: str | None = None,
+    ) -> dict[str, Any]:
+        """在固定测试种子集上运行 N 回合真实 MuJoCo 闭环评估，严格以 TaskEvaluator 统计成功率。"""
+        if model_id is not None:
+            self.model_load(model_id)
+        if self._loaded_policy is None:
+            raise LabError("尚未加载模型，请先加载或传入 model_id", code="no_model")
+
+        runner = self._loaded_policy["runner"]
+        rec = self._loaded_policy["model"]
+        binding = getattr(runner, "task_binding", {}) or {}
+        target_preset = preset or binding.get("scene_name")
+        if target_preset and target_preset in PRESETS and self.scene.name != target_preset:
+            self.load_preset(str(target_preset))
+        if not self.scene.task:
+            raise LabError("当前场景未配置 TaskSpec 任务目标，无法执行任务级多回合评估", code="no_task")
+
+        n_ep = max(1, min(int(episodes), 50))
+        eff_hz = float(getattr(runner, "policy_hz", 10.0) or 10.0)
+        steps_per_action = max(1, int(round(self.engine.control_hz / max(eff_hz, 1.0))))
+        max_policy_steps = max(10, min(int(max_steps), 600))
+        sim = self.engine.sim
+        controller = self.engine.controller
+        if controller.is_moving():
+            controller.stop()
+
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理在进行中", code="conflict")
+            self._inferring = True
+        was_paused = bool(sim.paused)
+        sim.set_paused(True)
+        t0 = time.monotonic()
+        per_episode: list[dict[str, Any]] = []
+        successes = 0
+        total_steps = 0
+
+        try:
+            for i in range(n_ep):
+                seed = int(eval_seed) + i
+                # 允许在推理锁内通过内部重置方法刷新初始种子
+                with self.lock:
+                    self._inferring = False
+                    self.reset_task(seed=seed, randomize=bool(randomize), object_jitter_xy=object_jitter_xy)
+                    self._inferring = True
+                for _ in range(15):
+                    sim.step_once(force=True)
+                snap0 = sim.snapshot()
+                tracker = EpisodeTracker()
+                tracker.reset(snap0)
+                goal_pos, target_obj = self._resolve_policy_goal_and_object(runner)
+
+                ep_steps = 0
+                satisfied_streak = 0
+                for step_idx in range(max_policy_steps):
+                    cur_snap = sim.snapshot()
+                    obs = runner.build_obs(
+                        cur_snap,
+                        runner.joint_names,
+                        goal_pos=goal_pos,
+                        target_object_name=target_obj,
+                    )
+                    action = np.asarray(runner.act(obs), dtype=np.float64).reshape(-1)
+                    q_now = np.asarray([j["pos"] for j in cur_snap["joints"]], dtype=np.float64)
+                    q_target, grip_target = runner.decode_action(
+                        action, q_now, max_gripper_m=float(sim.profile.gripper.max_width_m or GRIPPER_OPEN_M)
+                    )
+                    self._step_policy_interpolated(q_target, grip_target, steps_per_action, tracker)
+                    ep_steps = step_idx + 1
+                    ev = TaskEvaluator.evaluate(sim.snapshot(), self.scene, tracker)
+                    if ev["satisfied"]:
+                        satisfied_streak += 1
+                        if satisfied_streak >= 4:
+                            break
+                    else:
+                        satisfied_streak = 0
+
+                final_ev = TaskEvaluator.evaluate(sim.snapshot(), self.scene, tracker)
+                ok = bool(final_ev["satisfied"])
+                successes += int(ok)
+                total_steps += ep_steps
+                per_episode.append({
+                    "seed": seed,
+                    "success": ok,
+                    "steps": ep_steps,
+                    "progress": final_ev.get("progress", 0.0),
+                    "metrics": final_ev.get("metrics", {}),
+                    "predicates": final_ev.get("predicates", []),
+                })
+        finally:
+            try:
+                sim.set_paused(was_paused)
+            except Exception:
+                pass
+            with self.lock:
+                self._inferring = False
+
+        elapsed = time.monotonic() - t0
+        rate = float(successes) / float(n_ep)
+        mean_steps = float(total_steps) / float(n_ep)
+        task_id = str((self.scene.task or {}).get("task_id", self.scene.name))
+        self.db.add_benchmark(
+            f"bc_eval_{task_id}",
+            rate >= 0.7,
+            elapsed,
+            None,
+            {
+                "model_id": rec["id"],
+                "model": rec["name"],
+                "episodes": n_ep,
+                "successes": successes,
+                "success_rate": rate,
+                "eval_seed": int(eval_seed),
+                "randomize": bool(randomize),
+                "mean_steps": round(mean_steps, 2),
+            },
+        )
+        self.db.log(
+            "info",
+            "inference",
+            f"BC 模型 {rec['name']} 闭环评估（{task_id}, seed={eval_seed}）："
+            f"{successes}/{n_ep} ({rate * 100:.0f}%)",
+        )
+        return {
+            "model_id": rec["id"],
+            "model": rec["name"],
+            "task": task_id,
+            "scene": self.scene.name,
+            "episodes": n_ep,
+            "successes": successes,
+            "success_rate": round(rate, 4),
+            "eval_seed": int(eval_seed),
+            "randomize": bool(randomize),
+            "mean_steps": round(mean_steps, 2),
+            "elapsed_s": round(elapsed, 3),
+            "per_episode": per_episode,
+        }
 
     # ------------------------------------------------------------- 回放
     def replay_list(self) -> list[dict[str, Any]]:

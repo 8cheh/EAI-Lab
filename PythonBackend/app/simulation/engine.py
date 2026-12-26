@@ -264,6 +264,14 @@ class SimulationEngine:
             self.log("info", "scene", f"场景已重建：{scene.name}，物体 {len(scene.objects)} 个")
         self._notify_scene_changed()
 
+    def notify_scene_updated(self) -> int:
+        """热更新目标区位姿/半径等场景元信息后递增 scene_revision 并广播 scene_model。"""
+        with self._lock:
+            self.scene_revision += 1
+            rev = self.scene_revision
+        self._notify_scene_changed()
+        return rev
+
     def load_robot(self, profile: RobotProfile, scene: SceneSpec | None = None) -> None:
         target_scene = scene if scene is not None else self.sim.scene
         self.rebuild_scene(target_scene, profile=profile)
