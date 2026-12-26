@@ -251,5 +251,15 @@ def test_bc_v2_rest_endpoints(tmp_path: Path) -> None:
             )
             assert r_no_reset.status_code == 200, r_no_reset.text
             assert r_no_reset.json()["result"]["auto_reset"] is False
+
+            # 跨任务场景（如 peg_insertion）调用 task_state BC v2 /infer 必须自动切回绑定场景 pick_place 并重置
+            assert client.post("/api/scene/preset", json={"name": "peg_insertion"}).status_code == 200
+            r_cross = client.post(
+                f"/api/models/{mid}/infer",
+                json={"steps": 12, "hz": 20.0, "record": False},
+            )
+            assert r_cross.status_code == 200, r_cross.text
+            assert lab.scene.name == "pick_place"
+            assert r_cross.json()["result"]["auto_reset"] is True
     finally:
         db.close()

@@ -1662,6 +1662,9 @@ class Laboratory:
         slew_limit = float(env_cfg.get("slew_limit", MAX_CTRL_STEP))
 
         rng = np.random.default_rng(int(seed) if seed is not None else int(time.time_ns() & 0xFFFFFFFF))
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理或演示在进行中", code="conflict")
         if self.engine.controller.is_moving():
             self.engine.controller.stop()
 
@@ -1669,116 +1672,120 @@ class Laboratory:
             if self.scene.name != "push_goal" or not self.scene.objects or not self.scene.zones:
                 self.load_preset("push_goal")
 
+        with self.lock:
+            if self._inferring:
+                raise LabError("已有策略推理或演示在进行中", code="conflict")
+            self._inferring = True
         was_paused = bool(self.engine.sim.paused)
         self.engine.sim.set_paused(True)
         sim = self.engine.sim
 
-        # 采样目标与初始化状态
-        if eff_task == "push":
-            lo_o = np.asarray(env_cfg.get("push_object_low", PUSH_OBJECT_LOW), dtype=np.float64)
-            hi_o = np.asarray(env_cfg.get("push_object_high", PUSH_OBJECT_HIGH), dtype=np.float64)
-            lo_g = np.asarray(env_cfg.get("push_goal_low", PUSH_GOAL_LOW), dtype=np.float64)
-            hi_g = np.asarray(env_cfg.get("push_goal_high", PUSH_GOAL_HIGH), dtype=np.float64)
-            min_dist = float(env_cfg.get("push_min_object_goal_dist", PUSH_MIN_OBJECT_GOAL_DIST))
-            goal_radius = float(env_cfg.get("push_goal_radius", PUSH_GOAL_RADIUS))
-            obj_xy = lo_o.copy()
-            goal_xy = hi_g.copy()
-            for _ in range(200):
-                cand_o = rng.uniform(lo_o, hi_o)
-                cand_g = rng.uniform(lo_g, hi_g)
-                if abs(float(cand_o[0]) - 0.364) < 0.075 and abs(float(cand_o[1])) < 0.075:
-                    continue
-                obj_xy, goal_xy = cand_o, cand_g
-                if float(np.linalg.norm(cand_g - cand_o)) >= min_dist:
-                    break
-            sim.reset(keep_objects=True)
-            obj0 = self.scene.objects[0]
-            sim.set_object_pose(obj0.object_id, (float(obj_xy[0]), float(obj_xy[1]), obj0.half_height()))
-            new_zone_pos = (float(goal_xy[0]), float(goal_xy[1]), 0.0015)
-            sim.update_zone(0, new_zone_pos, radius=goal_radius)
-            if self.scene.zones:
-                self.scene.zones[0].pos = new_zone_pos
-                self.scene.zones[0].radius = float(goal_radius)
-            # 同步闭合夹爪（qpos + qvel=0 + ctrl + mj_forward）
-            fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
-            fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
-            if fl_id >= 0 and fr_id >= 0:
-                sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = FINGER_CLOSED
-                sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = FINGER_CLOSED
-                sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
-                sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
-            sim.set_gripper_opening(0.0)
-            mujoco.mj_forward(sim.model, sim.data)
-            self.task_tracker.reset(sim.snapshot())
-            self.engine.notify_scene_updated()
-            target = np.array([float(goal_xy[0]), float(goal_xy[1]), 0.0], dtype=np.float64)
-            success_tol = float(env_cfg.get("push_success_m", 0.03))
-            grip_cmd = 0.0
-        else:
-            # reach 训练时夹爪恒为张开状态；同步张开两指，避免此前跑过 push/闭合后触发观测分布偏移
-            fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
-            fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
-            if fl_id >= 0 and fr_id >= 0:
-                sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = 0.0
-                sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = 0.0
-                sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
-                sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
-            sim.set_gripper_opening(GRIPPER_OPEN_M)
-            mujoco.mj_forward(sim.model, sim.data)
-            cur_tcp = np.asarray(sim.snapshot()["tcp"]["pos"], dtype=np.float64)
-            target = None
-            best_dist = -1.0
-            for _ in range(64):
-                cand = np.array([
-                    float(rng.uniform(0.28, 0.50)),
-                    float(rng.uniform(-0.18, 0.18)),
-                    float(rng.uniform(0.12, 0.26)),
-                ], dtype=np.float64)
-                d_tcp = float(np.linalg.norm(cand - cur_tcp))
-                if d_tcp >= 0.10:
-                    target = cand
-                    break
-                if d_tcp > best_dist:
-                    best_dist = d_tcp
-                    target = cand
-            assert target is not None
-            success_tol = float(env_cfg.get("reach_success_m", 0.02))
-            grip_cmd = GRIPPER_OPEN_M
-
-        # 预查模型索引，供 ee_delta 雅可比控制使用
-        qpos_adr = np.array(
-            [int(sim.model.jnt_qposadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
-             for n in JOINT_NAMES],
-            dtype=np.int64,
-        )
-        dof_adr = np.array(
-            [int(sim.model.jnt_dofadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
-             for n in JOINT_NAMES],
-            dtype=np.int64,
-        )
-        tcp_site_id = int(mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_SITE, "tcp"))
-        jacp = np.zeros((3, sim.model.nv), dtype=np.float64)
-        jacr = np.zeros((3, sim.model.nv), dtype=np.float64)
-
-        snap = sim.snapshot()
-        if eff_task == "push" and snap.get("objects"):
-            final_dist = float(np.linalg.norm(np.asarray(snap["objects"][0]["pos"][:2]) - target[:2]))
-        else:
-            final_dist = float(np.linalg.norm(np.asarray(snap["tcp"]["pos"]) - target))
-
-        frames: list[dict[str, Any]] = []
-        default_cap = int(env_cfg.get("max_episode_steps", 120 if eff_task == "push" else 400))
-        if steps is None:
-            max_steps = max(20, default_cap)
-        else:
-            max_steps = max(20, min(int(steps), max(1500, default_cap)))
-        steps_run = 0
-        success = False
-        t_sim0 = float(snap["sim_time"])
-        t0 = time.time()
-        marker_pos = [float(target[0]), float(target[1]), 0.02 if eff_task == "push" else float(target[2])]
-        self.engine.set_debug_marker("rl_target", marker_pos)
         try:
+            # 采样目标与初始化状态
+            if eff_task == "push":
+                lo_o = np.asarray(env_cfg.get("push_object_low", PUSH_OBJECT_LOW), dtype=np.float64)
+                hi_o = np.asarray(env_cfg.get("push_object_high", PUSH_OBJECT_HIGH), dtype=np.float64)
+                lo_g = np.asarray(env_cfg.get("push_goal_low", PUSH_GOAL_LOW), dtype=np.float64)
+                hi_g = np.asarray(env_cfg.get("push_goal_high", PUSH_GOAL_HIGH), dtype=np.float64)
+                min_dist = float(env_cfg.get("push_min_object_goal_dist", PUSH_MIN_OBJECT_GOAL_DIST))
+                goal_radius = float(env_cfg.get("push_goal_radius", PUSH_GOAL_RADIUS))
+                obj_xy = lo_o.copy()
+                goal_xy = hi_g.copy()
+                for _ in range(200):
+                    cand_o = rng.uniform(lo_o, hi_o)
+                    cand_g = rng.uniform(lo_g, hi_g)
+                    if abs(float(cand_o[0]) - 0.364) < 0.075 and abs(float(cand_o[1])) < 0.075:
+                        continue
+                    obj_xy, goal_xy = cand_o, cand_g
+                    if float(np.linalg.norm(cand_g - cand_o)) >= min_dist:
+                        break
+                sim.reset(keep_objects=True)
+                obj0 = self.scene.objects[0]
+                sim.set_object_pose(obj0.object_id, (float(obj_xy[0]), float(obj_xy[1]), obj0.half_height()))
+                new_zone_pos = (float(goal_xy[0]), float(goal_xy[1]), 0.0015)
+                sim.update_zone(0, new_zone_pos, radius=goal_radius)
+                if self.scene.zones:
+                    self.scene.zones[0].pos = new_zone_pos
+                    self.scene.zones[0].radius = float(goal_radius)
+                # 同步闭合夹爪（qpos + qvel=0 + ctrl + mj_forward）
+                fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
+                fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
+                if fl_id >= 0 and fr_id >= 0:
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = FINGER_CLOSED
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = FINGER_CLOSED
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
+                sim.set_gripper_opening(0.0)
+                mujoco.mj_forward(sim.model, sim.data)
+                self.task_tracker.reset(sim.snapshot())
+                self.engine.notify_scene_updated()
+                target = np.array([float(goal_xy[0]), float(goal_xy[1]), 0.0], dtype=np.float64)
+                success_tol = float(env_cfg.get("push_success_m", 0.03))
+                grip_cmd = 0.0
+            else:
+                # reach 训练时夹爪恒为张开状态；同步张开两指，避免此前跑过 push/闭合后触发观测分布偏移
+                fl_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_left")
+                fr_id = mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, "finger_right")
+                if fl_id >= 0 and fr_id >= 0:
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fl_id])] = 0.0
+                    sim.data.qpos[int(sim.model.jnt_qposadr[fr_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fl_id])] = 0.0
+                    sim.data.qvel[int(sim.model.jnt_dofadr[fr_id])] = 0.0
+                sim.set_gripper_opening(GRIPPER_OPEN_M)
+                mujoco.mj_forward(sim.model, sim.data)
+                cur_tcp = np.asarray(sim.snapshot()["tcp"]["pos"], dtype=np.float64)
+                target = None
+                best_dist = -1.0
+                for _ in range(64):
+                    cand = np.array([
+                        float(rng.uniform(0.28, 0.50)),
+                        float(rng.uniform(-0.18, 0.18)),
+                        float(rng.uniform(0.12, 0.26)),
+                    ], dtype=np.float64)
+                    d_tcp = float(np.linalg.norm(cand - cur_tcp))
+                    if d_tcp >= 0.10:
+                        target = cand
+                        break
+                    if d_tcp > best_dist:
+                        best_dist = d_tcp
+                        target = cand
+                assert target is not None
+                success_tol = float(env_cfg.get("reach_success_m", 0.02))
+                grip_cmd = GRIPPER_OPEN_M
+
+            # 预查模型索引，供 ee_delta 雅可比控制使用
+            qpos_adr = np.array(
+                [int(sim.model.jnt_qposadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+                 for n in JOINT_NAMES],
+                dtype=np.int64,
+            )
+            dof_adr = np.array(
+                [int(sim.model.jnt_dofadr[mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_JOINT, n)])
+                 for n in JOINT_NAMES],
+                dtype=np.int64,
+            )
+            tcp_site_id = int(mujoco.mj_name2id(sim.model, mujoco.mjtObj.mjOBJ_SITE, "tcp"))
+            jacp = np.zeros((3, sim.model.nv), dtype=np.float64)
+            jacr = np.zeros((3, sim.model.nv), dtype=np.float64)
+
+            snap = sim.snapshot()
+            if eff_task == "push" and snap.get("objects"):
+                final_dist = float(np.linalg.norm(np.asarray(snap["objects"][0]["pos"][:2]) - target[:2]))
+            else:
+                final_dist = float(np.linalg.norm(np.asarray(snap["tcp"]["pos"]) - target))
+
+            frames: list[dict[str, Any]] = []
+            default_cap = int(env_cfg.get("max_episode_steps", 120 if eff_task == "push" else 400))
+            if steps is None:
+                max_steps = max(20, default_cap)
+            else:
+                max_steps = max(20, min(int(steps), max(1500, default_cap)))
+            steps_run = 0
+            success = False
+            t_sim0 = float(snap["sim_time"])
+            t0 = time.time()
+            marker_pos = [float(target[0]), float(target[1]), 0.02 if eff_task == "push" else float(target[2])]
+            self.engine.set_debug_marker("rl_target", marker_pos)
             for i in range(max_steps):
                 snap = sim.snapshot()
                 obs = observation_from_snapshot(snap, target, task=eff_task, obs_version=obs_version)
@@ -1854,6 +1861,8 @@ class Laboratory:
         finally:
             self.engine.clear_debug_marker("rl_target")
             self.engine.sim.set_paused(was_paused)
+            with self.lock:
+                self._inferring = False
 
         replay = None
         if record and frames:
@@ -1978,14 +1987,10 @@ class Laboratory:
         need_reset = bool(reset_before is True)
         need_preset_switch = False
         if reset_before is not False:
-            if bound_preset and bound_preset in PRESETS:
-                if reset_before is True and self.scene.name != bound_preset:
+            if bound_preset and bound_preset in PRESETS and self.scene.name != bound_preset:
+                if reset_before is True:
                     need_preset_switch = True
-                elif (
-                    reset_before is None
-                    and getattr(runner, "obs_mode", "proprio") == "task_state"
-                    and not self.scene.task
-                ):
+                elif reset_before is None and getattr(runner, "obs_mode", "proprio") == "task_state":
                     need_preset_switch = True
                     need_reset = True
             if not need_reset and reset_before is None and self.scene.task:

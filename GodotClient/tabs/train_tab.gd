@@ -530,7 +530,10 @@ func _apply_status(st: Dictionary) -> void:
 			if _training:
 				_training = false
 				_set_training(false)
-				await _commit_training(state)
+				if state == "failed" and st.get("model_path", null) == null:
+					_committed = true
+				else:
+					await _commit_training(state)
 
 
 ## 后端状态码 -> 中文（界面其余部分都用中文，避免直接显示 done/failed）。
@@ -619,10 +622,13 @@ func _refresh_models() -> void:
 			var ret_str := "—"
 			var dist_str := "—"
 			if not ev_dict.is_empty():
-				sr_str = "%.0f%%" % (float(ev_dict.get("success_rate", 0.0)) * 100.0)
+				var sr_v = ev_dict.get("success_rate", null)
+				if sr_v != null:
+					sr_str = "%.0f%%" % (float(sr_v) * 100.0)
 				ret_str = ApiUtil.fmt_num(ev_dict.get("mean_return", null), 2)
-				if ev_dict.has("mean_final_distance_m"):
-					dist_str = "%.1f mm" % (float(ev_dict.get("mean_final_distance_m", 0.0)) * 1000.0)
+				var dist_v = ev_dict.get("mean_final_distance_m", null)
+				if dist_v != null:
+					dist_str = "%.1f mm" % (float(dist_v) * 1000.0)
 			meta_text = "评估成功率=%s · 平均回报=%s · 误差=%s · %s" % [
 				sr_str, ret_str, dist_str,
 				ApiUtil.fmt_time(float(m.get("created_at", 0.0)))]
@@ -717,7 +723,8 @@ func _infer(model_id: int) -> void:
 	else:
 		var parts := PackedStringArray()
 		for oid in disp.keys():
-			parts.append("%s: %s" % [str(oid), ApiUtil.fmt_mm(float(disp[oid]), 1)])
+			var dv = disp[oid]
+			parts.append("%s: %s" % [str(oid), "—" if dv == null else ApiUtil.fmt_mm(float(dv), 1)])
 		model_result.add_child(UiKit.label("物体位移：" + "　".join(parts), 12, UiKit.TEXT_DIM))
 
 	var replay: Dictionary = {}
@@ -1008,10 +1015,12 @@ func _eval_rl(model_id: int = -1, model_task: String = "") -> void:
 		return
 	var res := ApiUtil.result_of(r)
 	var ev: Dictionary = res.get("eval", {}) if typeof(res.get("eval", null)) == TYPE_DICTIONARY else {}
-	rl_metrics.text = "RL 模型 #%d（%s · %s）评估：成功率 %.0f%%（%d 回合，平均回报 %.2f，平均误差 %.1f mm，%.1f 步）" % [
+	var ev_dist_v = ev.get("mean_final_distance_m", null)
+	var ev_dist_str := "—" if ev_dist_v == null else ("%.1f mm" % (float(ev_dist_v) * 1000.0))
+	rl_metrics.text = "RL 模型 #%d（%s · %s）评估：成功率 %.0f%%（%d 回合，平均回报 %.2f，平均误差 %s，%.1f 步）" % [
 		int(res.get("model_id", 0)), str(res.get("model", "")), str(res.get("task", sel_task)),
 		float(ev.get("success_rate", 0.0)) * 100.0, int(ev.get("episodes", 0)),
-		float(ev.get("mean_return", 0.0)), float(ev.get("mean_final_distance_m", 0.0)) * 1000.0,
+		float(ev.get("mean_return", 0.0)), ev_dist_str,
 		float(ev.get("mean_length", 0.0))]
 	rl_status.text = "RL 评估完成（%s · eval_seed=%d）。" % [str(res.get("task", sel_task)), eval_seed]
 
@@ -1035,9 +1044,12 @@ func _play_rl(model_id: int = -1, model_task: String = "") -> void:
 	var res := ApiUtil.result_of(r)
 	var raw_replay = res.get("replay", {})
 	var replay: Dictionary = raw_replay if typeof(raw_replay) == TYPE_DICTIONARY else {}
-	var target: Array = res.get("target", [0, 0, 0])
+	var target_v = res.get("target", [0.0, 0.0, 0.0])
+	var target: Array = target_v if (typeof(target_v) == TYPE_ARRAY and (target_v as Array).size() >= 3) else [0.0, 0.0, 0.0]
 	var rtask := str(res.get("task", sel_task))
 	var err_label := "物体距目标区" if rtask == "push" else "末端误差"
+	var rid_v = replay.get("id", null)
+	var rid_int := int(rid_v) if rid_v != null else 0
 	rl_metrics.text = "RL 实机演示（%s）：%s · %s %.1f mm · %d 步 · %.1f s · 目标(%.0f, %.0f, %.0f) mm · 回放 #%d" % [
 		rtask,
 		"成功" if bool(res.get("success", false)) else "未达标",
@@ -1045,9 +1057,9 @@ func _play_rl(model_id: int = -1, model_task: String = "") -> void:
 		float(res.get("final_distance_m", 0.0)) * 1000.0, int(res.get("steps", 0)),
 		float(res.get("elapsed_s", 0.0)),
 		float(target[0]) * 1000.0, float(target[1]) * 1000.0, float(target[2]) * 1000.0,
-		int(replay.get("id", 0))]
-	if replay.get("id") != null:
-		rl_status.text = "RL 实机演示（%s）已生成回放 #%d，可到「回放」页查看机械臂运动过程。" % [rtask, int(replay.get("id", 0))]
+		rid_int]
+	if rid_v != null:
+		rl_status.text = "RL 实机演示（%s）已生成回放 #%d，可到「回放」页查看机械臂运动过程。" % [rtask, rid_int]
 	else:
 		rl_status.text = "RL 实机演示（%s）已结束。" % rtask
 

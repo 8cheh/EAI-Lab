@@ -427,7 +427,12 @@ func _update_scene_label(scene: Dictionary) -> void:
 	var task_v = scene.get("task", null)
 	_task_meta = task_v if typeof(task_v) == TYPE_DICTIONARY else {}
 	var live_ev = AppState.state.get("task_eval", null)
-	if typeof(live_ev) == TYPE_DICTIONARY and not (live_ev as Dictionary).is_empty():
+	var live_matches := false
+	if not _task_meta.is_empty() and typeof(live_ev) == TYPE_DICTIONARY and not (live_ev as Dictionary).is_empty():
+		var want_tid := str(_task_meta.get("task_id", ""))
+		var got_tid := str((live_ev as Dictionary).get("task_id", ""))
+		live_matches = want_tid == "" or want_tid == got_tid
+	if live_matches:
 		_update_task_label(live_ev as Dictionary)
 	else:
 		_update_task_label({})
