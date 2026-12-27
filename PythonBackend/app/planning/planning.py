@@ -14,6 +14,7 @@ import numpy as np
 
 from ..simulation.math3d import euler_xyz_to_quat, mat_to_quat, quat_slerp
 from ..simulation.model_builder import JOINT_ACC_LIMIT, JOINT_NAMES, JOINT_VEL_LIMIT
+from ..tasks.task_spec import fixture_world_aabb
 
 MAX_TCP_PATH_POINTS = 64
 
@@ -608,16 +609,28 @@ def _segment_hits_box_2d(
     p1: np.ndarray,
     box_min_xy: np.ndarray,
     box_max_xy: np.ndarray,
-    samples: int = 24,
 ) -> bool:
-    for a in np.linspace(0.0, 1.0, samples):
-        pt = p0 * (1.0 - a) + p1 * a
-        if (
-            box_min_xy[0] <= pt[0] <= box_max_xy[0]
-            and box_min_xy[1] <= pt[1] <= box_max_xy[1]
-        ):
-            return True
-    return False
+    """精确二维线段与轴对齐矩形相交判定（Liang-Barsky Slab 算法）。"""
+    tmin, tmax = 0.0, 1.0
+    d = p1 - p0
+    for i in (0, 1):
+        di = float(d[i])
+        p0i = float(p0[i])
+        bmin = float(box_min_xy[i])
+        bmax = float(box_max_xy[i])
+        if abs(di) < 1e-12:
+            if p0i < bmin or p0i > bmax:
+                return False
+        else:
+            t1 = (bmin - p0i) / di
+            t2 = (bmax - p0i) / di
+            if t1 > t2:
+                t1, t2 = t2, t1
+            tmin = max(tmin, t1)
+            tmax = min(tmax, t2)
+            if tmin > tmax:
+                return False
+    return True
 
 
 def plan_clearance_transport(
@@ -629,6 +642,7 @@ def plan_clearance_transport(
     *,
     held_height_m: float = 0.04,
     clearance_margin_m: float = 0.055,
+    max_safe_z: float = 0.34,
     speed_scale: float = 0.85,
     seed: int = 0,
     label: str = "越障搬运规划",
@@ -643,40 +657,50 @@ def plan_clearance_transport(
 
     col_fn = lambda q: bool(kin.is_state_colliding(q, include_obstacles=True, include_table=True))
 
-    # 计算横跨起点到目标线段上所有可能干涉的障碍物最大顶面高度
+    # 计算横跨起点到目标线段上所有可能干涉的障碍物最大顶面高度（含旋转后的三维世界包围盒）
     max_obs_top = 0.0
     pad_xy = 0.055
     for fix in fixtures:
-        cx, cy, cz = float(fix.pos[0]), float(fix.pos[1]), float(fix.pos[2])
-        if fix.kind == "cylinder":
-            hx = hy = float(fix.size[0])
-            hz = float(fix.size[1])
-        else:
-            hx, hy, hz = float(fix.size[0]), float(fix.size[1]), float(fix.size[2])
-        top_z = cz + hz
-        bot_z = cz - hz
+        lo, hi = fixture_world_aabb(fix)
+        bot_z = float(lo[2])
+        top_z = float(hi[2])
         # 仅考虑位于桌面下方空间、且可能挡住搬运高度的障碍物（忽略高空遮挡棚）
         if bot_z > 0.20:
             continue
-        bmin = np.array([cx - hx - pad_xy, cy - hy - pad_xy], dtype=np.float64)
-        bmax = np.array([cx + hx + pad_xy, cy + hy + pad_xy], dtype=np.float64)
+        bmin = np.array([float(lo[0]) - pad_xy, float(lo[1]) - pad_xy], dtype=np.float64)
+        bmax = np.array([float(hi[0]) + pad_xy, float(hi[1]) + pad_xy], dtype=np.float64)
         if _segment_hits_box_2d(p0[:2], p1[:2], bmin, bmax):
             max_obs_top = max(max_obs_top, top_z)
 
     # EAI-A6 夹爪指尖位于 TCP 下方 37 mm；安全高度需覆盖障碍顶面 + 物体高度 + 37 mm 指尖余量 + 安全边距
     safe_z = max(float(p0[2]), float(p1[2]))
     if max_obs_top > 0.0:
-        safe_z = max(safe_z, max_obs_top + float(held_height_m) + float(clearance_margin_m) + 0.037)
-        safe_z = min(safe_z, 0.34)
+        obs_required_z = max_obs_top + float(held_height_m) + float(clearance_margin_m) + 0.037
+        if obs_required_z > float(max_safe_z):
+            raise PlanningError(
+                f"越障搬运所需安全高度 {obs_required_z:.3f} m 超出安全工作空间上限 {float(max_safe_z):.3f} m"
+                f"（障碍顶面 {max_obs_top:.3f} m），已拒绝不安全轨迹",
+                code="clearance_exceeded",
+                detail={
+                    "required_safe_z_m": round(obs_required_z, 4),
+                    "max_safe_z_m": round(float(max_safe_z), 4),
+                    "max_obs_top_m": round(max_obs_top, 4),
+                    "held_height_m": float(held_height_m),
+                    "clearance_margin_m": float(clearance_margin_m),
+                },
+            )
+        safe_z = max(safe_z, obs_required_z)
 
     via_positions: list[np.ndarray] = []
-    if max_obs_top > 0.0 and safe_z > max(float(p0[2]), float(p1[2])) + 0.015:
-        via_positions = [
-            np.array([float(p0[0]), float(p0[1]), safe_z], dtype=np.float64),
-            np.array([float(0.5 * (p0[0] + p1[0])), float(0.5 * (p0[1] + p1[1])), safe_z], dtype=np.float64),
-            np.array([float(p1[0]), float(p1[1]), safe_z], dtype=np.float64),
-            p1,
-        ]
+    if max_obs_top > 0.0:
+        if float(p0[2]) < safe_z - 1e-3:
+            via_positions.append(np.array([float(p0[0]), float(p0[1]), safe_z], dtype=np.float64))
+        via_positions.append(
+            np.array([float(0.5 * (p0[0] + p1[0])), float(0.5 * (p0[1] + p1[1])), safe_z], dtype=np.float64)
+        )
+        if float(p1[2]) < safe_z - 1e-3:
+            via_positions.append(np.array([float(p1[0]), float(p1[1]), safe_z], dtype=np.float64))
+        via_positions.append(p1)
     else:
         via_positions = [p1]
 

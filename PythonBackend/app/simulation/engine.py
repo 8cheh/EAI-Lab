@@ -113,13 +113,16 @@ class SimulationEngine:
                 continue
             self._step_counter += 1
             if not self.sim.paused:
-                for fn in list(self._tick_listeners):
-                    try:
-                        fn(self._step_counter)
-                    except Exception:
-                        pass
+                self._dispatch_tick_listeners()
             if publish_every > 0 and self._step_counter % publish_every == 0:
                 self._publish()
+
+    def _dispatch_tick_listeners(self) -> None:
+        for fn in list(self._tick_listeners):
+            try:
+                fn(self._step_counter)
+            except Exception:
+                pass
 
     def step_manual(self, n: int = 1) -> None:
         """手动推进（暂停时用于单步调试与测试）。"""
@@ -127,6 +130,7 @@ class SimulationEngine:
             self.controller.tick()
             self.sim.step_once(force=True)
             self._step_counter += 1
+            self._dispatch_tick_listeners()
         self._publish()
 
     def set_debug_contacts_enabled(self, enabled: bool) -> None:

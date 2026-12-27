@@ -99,6 +99,9 @@ class Simulator(PhysicsBackend):
         self._cam_ids: dict[str, int] = {}
         self._geom_names: list[str] = []
         self._body_names: list[str] = []
+        self._obstacle_geom_ids: frozenset[int] = frozenset()
+        self._robot_geom_ids: frozenset[int] = frozenset()
+        self._last_step_obstacle_pairs: list[dict[str, Any]] = []
 
         self.paused = False
         self.step_count = 0
@@ -184,6 +187,14 @@ class Simulator(PhysicsBackend):
             mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i) or f"body{i}"
             for i in range(self.model.nbody)
         ]
+        self._obstacle_geom_ids = frozenset(
+            gid for gid, role in self.binding.geom_roles.items() if role == "obstacle"
+        )
+        self._robot_geom_ids = frozenset(
+            gid for gid, role in self.binding.geom_roles.items()
+            if role in ("robot_arm", "robot_base", "robot_gripper")
+        )
+        self._last_step_obstacle_pairs = []
 
         # 初始化：把物体摆到场景定义位姿，机械臂回 home
         self._apply_scene_poses()
@@ -369,20 +380,66 @@ class Simulator(PhysicsBackend):
                 dtype=np.float64,
             )
 
+    def _collect_obstacle_contacts_locked(
+        self,
+        acc: dict[tuple[str, str], float],
+        force_buf: np.ndarray,
+    ) -> None:
+        """在已持锁状态下扫描当前物理子步中的机械臂-障碍物接触并保留每对最大接触力。"""
+        robot_gids = self._robot_geom_ids
+        obs_gids = self._obstacle_geom_ids
+        names = self._geom_names
+        n_names = len(names)
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            gid1 = int(c.geom1)
+            gid2 = int(c.geom2)
+            if not (
+                (gid1 in robot_gids and gid2 in obs_gids)
+                or (gid2 in robot_gids and gid1 in obs_gids)
+            ):
+                continue
+            g1 = names[gid1] if 0 <= gid1 < n_names else ""
+            g2 = names[gid2] if 0 <= gid2 < n_names else ""
+            if not g1 or not g2:
+                continue
+            mujoco.mj_contactForce(self.model, self.data, i, force_buf)
+            f_mag = float(np.linalg.norm(force_buf[:3]))
+            key = (g1, g2)
+            prev = acc.get(key)
+            if prev is None or f_mag > prev:
+                acc[key] = f_mag
+
+    def last_step_obstacle_pairs(self) -> list[dict[str, Any]]:
+        """返回最近一次 step_once 全部物理子步内观测到的机械臂-障碍物碰撞对列表。"""
+        with self.lock:
+            return [dict(p) for p in self._last_step_obstacle_pairs]
+
     # ------------------------------------------------------------ 推进与重置
     def step_once(self, force: bool = False) -> None:
         """推进一个控制周期（若干物理步）。force=True 时即使暂停也推进（单步调试）。"""
         with self.lock:
             if self.paused and not force:
                 return
+            check_obs = bool(self._obstacle_geom_ids)
+            step_obs: dict[tuple[str, str], float] = {}
+            force_buf = np.zeros(6, dtype=np.float64) if check_obs else None
             for _ in range(self.decimation):
                 mujoco.mj_step(self.model, self.data)
+                if check_obs and self.data.ncon > 0:
+                    assert force_buf is not None
+                    self._collect_obstacle_contacts_locked(step_obs, force_buf)
             self.step_count += 1
+            self._last_step_obstacle_pairs = [
+                {"a": a, "b": b, "force": f, "kind": "机械臂-障碍物"}
+                for (a, b), f in step_obs.items()
+            ]
 
     def reset(self, keep_objects: bool = True) -> None:
         with self.lock:
             self._apply_scene_poses()
             self.step_count = 0
+            self._last_step_obstacle_pairs = []
             if not keep_objects:
                 mujoco.mj_forward(self.model, self.data)
 

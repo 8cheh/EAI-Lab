@@ -16,6 +16,7 @@ from typing import Any, Literal, Mapping, Sequence
 
 import numpy as np
 
+from ..simulation.math3d import quat_to_mat
 from ..simulation.scene import (
     TABLE_CENTER,
     TABLE_HALF,
@@ -167,22 +168,32 @@ def _object_radius_xy(obj: ObjectSpec) -> float:
     return obj.size * 0.5
 
 
-def _fixture_aabb(fix: FixtureSpec) -> tuple[np.ndarray, np.ndarray]:
-    """返回静态工装/障碍物的保守世界轴对齐包围盒 (min_xyz, max_xyz)。"""
-    cx, cy, cz = float(fix.pos[0]), float(fix.pos[1]), float(fix.pos[2])
+def fixture_world_aabb(fix: FixtureSpec) -> tuple[np.ndarray, np.ndarray]:
+    """返回静态工装/障碍物在世界坐标系下的精确三维轴对齐包围盒 (min_xyz, max_xyz)。
+
+    完整计入 ``fix.quat`` 在 X/Y/Z 任意三维旋转后的包络：
+    - box：旋转矩阵绝对值映射局部半尺寸 ``|R| @ [hx, hy, hz]``；
+    - cylinder：沿世界各轴精确投影 ``r * hypot(R[i,0], R[i,1]) + hl * |R[i,2]|``。
+    """
+    center = np.array([float(fix.pos[0]), float(fix.pos[1]), float(fix.pos[2])], dtype=np.float64)
+    rot = quat_to_mat(fix.quat)
     if fix.kind == "cylinder":
-        hx = hy = float(fix.size[0])
-        hz = float(fix.size[1])
+        r = float(fix.size[0])
+        hl = float(fix.size[1])
+        ext = np.array(
+            [
+                r * math.hypot(float(rot[i, 0]), float(rot[i, 1])) + hl * abs(float(rot[i, 2]))
+                for i in range(3)
+            ],
+            dtype=np.float64,
+        )
     else:
-        hx, hy, hz = float(fix.size[0]), float(fix.size[1]), float(fix.size[2])
-    # 若存在旋转，按保守包络展开 XY
-    qw, qx, qy, qz = (float(v) for v in fix.quat)
-    if abs(qx) + abs(qy) + abs(qz) > 1e-6:
-        r_xy = math.hypot(hx, hy)
-        hx = hy = r_xy
-    lo = np.array([cx - hx, cy - hy, cz - hz], dtype=np.float64)
-    hi = np.array([cx + hx, cy + hy, cz + hz], dtype=np.float64)
-    return lo, hi
+        half = np.array([float(fix.size[0]), float(fix.size[1]), float(fix.size[2])], dtype=np.float64)
+        ext = np.abs(rot) @ half
+    return center - ext, center + ext
+
+
+_fixture_aabb = fixture_world_aabb
 
 
 def _point_clear_of_fixtures(
@@ -367,6 +378,7 @@ class EpisodeTracker:
         self.obstacle_collisions: int = 0
         self.max_obstacle_force_n: float = 0.0
         self.obstacle_collision_pairs: list[dict[str, Any]] = []
+        self._obstacle_peak_forces: list[float] = []
         self.step_count: int = 0
 
     def reset(self, snapshot: Mapping[str, Any] | None = None) -> None:
@@ -379,6 +391,7 @@ class EpisodeTracker:
             self.obstacle_collisions = 0
             self.max_obstacle_force_n = 0.0
             self.obstacle_collision_pairs.clear()
+            self._obstacle_peak_forces.clear()
             self.step_count = 0
             if snapshot is not None:
                 self._capture_initial_locked(snapshot)
@@ -396,7 +409,12 @@ class EpisodeTracker:
             if name and name not in self.init_pos_by_name:
                 self.init_pos_by_name[name] = pos.copy()
 
-    def update(self, snapshot: Mapping[str, Any]) -> None:
+    def update(
+        self,
+        snapshot: Mapping[str, Any],
+        *,
+        extra_obstacle_pairs: Sequence[Mapping[str, Any]] | None = None,
+    ) -> None:
         with self._lock:
             if not self.init_pos_by_id and snapshot.get("objects"):
                 self._capture_initial_locked(snapshot)
@@ -419,17 +437,33 @@ class EpisodeTracker:
                     self.stable_ticks_by_id[oid] = 0
                 self.last_pos_by_id[oid] = pos.copy()
 
+            merged_obs: dict[tuple[str, str], float] = {}
             pairs = (snapshot.get("collision") or {}).get("pairs") or []
-            obs_pairs = [p for p in pairs if p.get("kind") == "机械臂-障碍物"]
-            if obs_pairs:
+            for p in pairs:
+                if p.get("kind") != "机械臂-障碍物":
+                    continue
+                key = (str(p.get("a", "")), str(p.get("b", "")))
+                f_val = float(p.get("force", 0.0))
+                if key not in merged_obs or f_val > merged_obs[key]:
+                    merged_obs[key] = f_val
+            if extra_obstacle_pairs:
+                for p in extra_obstacle_pairs:
+                    if p.get("kind", "机械臂-障碍物") != "机械臂-障碍物":
+                        continue
+                    key = (str(p.get("a", "")), str(p.get("b", "")))
+                    f_val = float(p.get("force", 0.0))
+                    if key not in merged_obs or f_val > merged_obs[key]:
+                        merged_obs[key] = f_val
+            if merged_obs:
                 self.obstacle_collisions += 1
-                peak = max(float(p.get("force", 0.0)) for p in obs_pairs)
+                peak = max(merged_obs.values())
                 self.max_obstacle_force_n = max(self.max_obstacle_force_n, peak)
+                self._obstacle_peak_forces.append(peak)
                 if len(self.obstacle_collision_pairs) < 50:
                     self.obstacle_collision_pairs.append({
                         "step": self.step_count,
-                        "pairs": [{"a": p.get("a"), "b": p.get("b"), "force": float(p.get("force", 0.0))}
-                                  for p in obs_pairs],
+                        "pairs": [{"a": a, "b": b, "force": f_val}
+                                  for (a, b), f_val in merged_obs.items()],
                     })
 
     def stats(self) -> dict[str, Any]:
@@ -449,25 +483,32 @@ def _find_object(
     params: Mapping[str, Any],
     fallback_name: str | None = None,
 ) -> Mapping[str, Any] | None:
-    oid = params.get("object_id")
-    if oid:
+    oid = str(params["object_id"]).strip() if params.get("object_id") is not None else ""
+    raw_name = params.get("object") if params.get("object") is not None else params.get("name")
+    name = str(raw_name).strip() if raw_name is not None else ""
+    color = str(params["color"]).strip() if params.get("color") is not None else ""
+    kind = str(params["kind"]).strip() if params.get("kind") is not None else ""
+
+    if oid or name or color or kind:
         for o in objects:
-            if str(o.get("id", "")) == str(oid):
-                return o
-    name = params.get("object") or params.get("name") or fallback_name
-    if name:
-        for o in objects:
-            if str(o.get("name", "")) == str(name):
-                return o
-    color = params.get("color")
-    kind = params.get("kind")
-    if color or kind:
-        for o in objects:
-            if color and o.get("color") != color:
+            if oid and str(o.get("id", "")) != oid:
                 continue
-            if kind and o.get("kind") != kind:
+            if name and str(o.get("name", "")) != name:
+                continue
+            if color and str(o.get("color", "")) != color:
+                continue
+            if kind and str(o.get("kind", "")) != kind:
                 continue
             return o
+        return None
+
+    fb = str(fallback_name).strip() if fallback_name is not None else ""
+    if fb:
+        for o in objects:
+            if str(o.get("name", "")) == fb:
+                return o
+        return None
+
     return objects[0] if objects else None
 
 
@@ -476,11 +517,14 @@ def _find_zone(
     params: Mapping[str, Any],
     fallback_name: str | None = None,
 ) -> ZoneSpec | None:
-    zname = params.get("zone") or fallback_name
+    zname = str(params["zone"]).strip() if params.get("zone") is not None else ""
+    if not zname and fallback_name is not None:
+        zname = str(fallback_name).strip()
     if zname:
         for z in zones:
-            if z.name == str(zname):
+            if z.name == zname:
                 return z
+        return None
     return zones[0] if zones else None
 
 
@@ -765,10 +809,7 @@ class TaskEvaluator:
             label = pred.label or "全程无障碍物碰撞"
             if tracker is not None:
                 if max_force > 0.0:
-                    cnt = sum(
-                        1 for evt in tracker.obstacle_collision_pairs
-                        if any(float(pair.get("force", 0.0)) >= max_force for pair in evt.get("pairs", []))
-                    )
+                    cnt = sum(1 for f in tracker._obstacle_peak_forces if f >= max_force)
                 else:
                     cnt = int(tracker.obstacle_collisions)
             else:

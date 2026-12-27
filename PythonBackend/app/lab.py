@@ -122,13 +122,18 @@ class Laboratory:
             self.medals.award("first_robot_control")
             self.medals.award("first_trajectory")
 
-    def _on_sim_tick(self, step_counter: int) -> None:
-        # 50 Hz 追踪回合统计（峰值高度、稳定帧、障碍物碰撞），开销极低且不漏瞬时碰撞
-        if step_counter % 2 == 0:
-            try:
-                self.task_tracker.update(self.engine.sim.snapshot())
-            except Exception:
-                pass
+    def _on_sim_tick(self, _step_counter: int) -> None:
+        # 每个 100 Hz 控制周期（合并内部全部物理子步的障碍接触）追踪回合统计，
+        # 确保瞬时机械臂-障碍物碰撞与物体峰值高度在任意步进路径下都不会漏检。
+        try:
+            sim = self.engine.sim
+            snap = sim.snapshot()
+            self.task_tracker.update(
+                snap,
+                extra_obstacle_pairs=sim.last_step_obstacle_pairs(),
+            )
+        except Exception:
+            pass
 
 
     def _ensure_scene_mutable(self) -> None:
@@ -522,19 +527,23 @@ class Laboratory:
             self.task_tracker.reset(self.engine.sim.snapshot())
             return self.scene.to_dict()
 
+    def _load_preset_locked(self, name: str) -> dict[str, Any]:
+        """仅供已持有 self.lock 的内部流程调用（不额外检查 _inferring）。"""
+        try:
+            scene = build_preset(name)
+        except KeyError as exc:
+            raise LabError(str(exc), code="unknown_preset") from exc
+        self.scene = scene
+        self._base_scene = SceneSpec.from_dict(scene.to_dict())
+        self.engine.rebuild_scene(scene)
+        self.task_tracker.reset(self.engine.sim.snapshot())
+        self.db.log("info", "scene", f"加载场景预设 {name}")
+        return self.scene.to_dict()
+
     def load_preset(self, name: str) -> dict[str, Any]:
         with self.lock:
             self._ensure_scene_mutable()
-            try:
-                scene = build_preset(name)
-            except KeyError as exc:
-                raise LabError(str(exc), code="unknown_preset") from exc
-            self.scene = scene
-            self._base_scene = SceneSpec.from_dict(scene.to_dict())
-            self.engine.rebuild_scene(scene)
-            self.task_tracker.reset(self.engine.sim.snapshot())
-            self.db.log("info", "scene", f"加载场景预设 {name}")
-            return self.scene.to_dict()
+            return self._load_preset_locked(name)
 
     # --------------------------------------------------------------- 任务引擎
     def evaluate_task(self, snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -562,11 +571,107 @@ class Laboratory:
                     task_dict = TaskSpec.from_dict(spec).to_dict()
                 except Exception as exc:
                     raise LabError(f"任务规格无效：{exc}", code="bad_task") from exc
+            changed = self.scene.task != task_dict
             self.scene.task = task_dict
             self.engine.sim.scene.task = task_dict
             self._base_scene.task = task_dict
             self.task_tracker.reset(self.engine.sim.snapshot())
+            if changed:
+                self.engine.notify_scene_updated()
             return self.task_status()
+
+    def _reset_task_locked(
+        self,
+        *,
+        seed: int | None = None,
+        randomize: bool = False,
+        object_jitter_xy: float | None = None,
+        zone_jitter_xy: float | None = None,
+    ) -> dict[str, Any]:
+        """仅供已持有 self.lock 的内部流程调用（不对外暴露 _inferring=False 窗口）。"""
+        mat_scene = materialize_scene(
+            self._base_scene,
+            seed=seed,
+            randomize=bool(randomize),
+            object_jitter_xy=object_jitter_xy,
+            zone_jitter_xy=zone_jitter_xy,
+        )
+        prev_scene = self.engine.sim.scene
+        cur_obj_ids = [o.object_id for o in prev_scene.objects]
+        new_obj_ids = [o.object_id for o in mat_scene.objects]
+        cur_fix_ids = [f.fixture_id for f in prev_scene.fixtures]
+        new_fix_ids = [f.fixture_id for f in mat_scene.fixtures]
+        prev_zones = [
+            (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
+            for z in prev_scene.zones
+        ]
+        new_zones = [
+            (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
+            for z in mat_scene.zones
+        ]
+        prev_objects = [
+            (
+                o.object_id,
+                o.name,
+                o.kind,
+                o.color,
+                float(o.size),
+                o.height,
+                tuple(float(v) for v in o.pos),
+                tuple(float(v) for v in o.quat),
+            )
+            for o in prev_scene.objects
+        ]
+        new_objects = [
+            (
+                o.object_id,
+                o.name,
+                o.kind,
+                o.color,
+                float(o.size),
+                o.height,
+                tuple(float(v) for v in o.pos),
+                tuple(float(v) for v in o.quat),
+            )
+            for o in mat_scene.objects
+        ]
+        scene_meta_changed = (
+            prev_zones != new_zones
+            or prev_objects != new_objects
+            or prev_scene.seed != mat_scene.seed
+            or prev_scene.task != mat_scene.task
+        )
+        can_hot_reset = (
+            cur_obj_ids == new_obj_ids
+            and cur_fix_ids == new_fix_ids
+            and len(prev_scene.zones) == len(mat_scene.zones)
+        )
+        self.scene = mat_scene
+        if can_hot_reset:
+            self.engine.controller.stop()
+            with self.engine.sim.lock:
+                self.engine.sim.scene = mat_scene
+                for idx, z in enumerate(mat_scene.zones):
+                    self.engine.sim.update_zone(idx, z.pos, z.radius)
+                self.engine.sim.reset(keep_objects=True)
+            grip_init = None
+            if isinstance(mat_scene.task, dict) and isinstance(mat_scene.task.get("init"), dict):
+                grip_init = mat_scene.task["init"].get("gripper_open_m")
+            self.engine.controller.gripper_target_m = (
+                float(grip_init) if grip_init is not None else self.engine.controller.max_gripper_open_m
+            )
+            self._grasp_check = None
+            self.task_tracker.reset(self.engine.sim.snapshot())
+            if scene_meta_changed:
+                self.engine.notify_scene_updated()
+        else:
+            self.engine.rebuild_scene(mat_scene)
+            self._grasp_check = None
+            self.task_tracker.reset(self.engine.sim.snapshot())
+        return {
+            "scene": self.scene.to_dict(),
+            "task": self.task_status(),
+        }
 
     def reset_task(
         self,
@@ -579,55 +684,12 @@ class Laboratory:
         """按可复现的 seed 与扰动条件重置场景、物体、目标区、机械臂及任务追踪器。"""
         with self.lock:
             self._ensure_scene_mutable()
-            mat_scene = materialize_scene(
-                self._base_scene,
+            return self._reset_task_locked(
                 seed=seed,
-                randomize=bool(randomize),
+                randomize=randomize,
                 object_jitter_xy=object_jitter_xy,
                 zone_jitter_xy=zone_jitter_xy,
             )
-            cur_obj_ids = [o.object_id for o in self.engine.sim.scene.objects]
-            new_obj_ids = [o.object_id for o in mat_scene.objects]
-            cur_fix_ids = [f.fixture_id for f in self.engine.sim.scene.fixtures]
-            new_fix_ids = [f.fixture_id for f in mat_scene.fixtures]
-            prev_zones = [
-                (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
-                for z in self.engine.sim.scene.zones
-            ]
-            new_zones = [
-                (tuple(float(v) for v in z.pos), float(z.radius), str(z.color), str(z.label))
-                for z in mat_scene.zones
-            ]
-            zones_changed = prev_zones != new_zones
-            can_hot_reset = (
-                cur_obj_ids == new_obj_ids
-                and cur_fix_ids == new_fix_ids
-                and len(self.engine.sim.scene.zones) == len(mat_scene.zones)
-            )
-            self.scene = mat_scene
-            if can_hot_reset:
-                self.engine.controller.stop()
-                with self.engine.sim.lock:
-                    self.engine.sim.scene = mat_scene
-                    for idx, z in enumerate(mat_scene.zones):
-                        self.engine.sim.update_zone(idx, z.pos, z.radius)
-                    self.engine.sim.reset(keep_objects=True)
-                grip_init = None
-                if isinstance(mat_scene.task, dict) and isinstance(mat_scene.task.get("init"), dict):
-                    grip_init = mat_scene.task["init"].get("gripper_open_m")
-                self.engine.controller.gripper_target_m = (
-                    float(grip_init) if grip_init is not None else self.engine.controller.max_gripper_open_m
-                )
-                if zones_changed:
-                    self.engine.notify_scene_updated()
-            else:
-                self.engine.rebuild_scene(mat_scene)
-            self._grasp_check = None
-            self.task_tracker.reset(self.engine.sim.snapshot())
-            return {
-                "scene": self.scene.to_dict(),
-                "task": self.task_status(),
-            }
 
     @staticmethod
     def _finite_float(val: Any, name: str) -> float:
@@ -1260,6 +1322,7 @@ class Laboratory:
         from .learning.demo_collector import collect_demonstrations
         with self.lock:
             self._ensure_scene_mutable()
+            self._inferring = True
         try:
             res = collect_demonstrations(
                 self,
@@ -1272,6 +1335,9 @@ class Laboratory:
             )
         except ValueError as exc:
             raise LabError(str(exc), code="bad_argument") from exc
+        finally:
+            with self.lock:
+                self._inferring = False
         self.db.log(
             "info",
             "demo",
@@ -1665,22 +1731,21 @@ class Laboratory:
         with self.lock:
             if self._inferring:
                 raise LabError("已有策略推理或演示在进行中", code="conflict")
-        if self.engine.controller.is_moving():
-            self.engine.controller.stop()
-
-        if eff_task == "push":
-            if self.scene.name != "push_goal" or not self.scene.objects or not self.scene.zones:
-                self.load_preset("push_goal")
-
-        with self.lock:
-            if self._inferring:
-                raise LabError("已有策略推理或演示在进行中", code="conflict")
             self._inferring = True
         was_paused = bool(self.engine.sim.paused)
-        self.engine.sim.set_paused(True)
-        sim = self.engine.sim
 
         try:
+            if self.engine.controller.is_moving():
+                self.engine.controller.stop()
+            self.engine.sim.set_paused(True)
+
+            if eff_task == "push":
+                if self.scene.name != "push_goal" or not self.scene.objects or not self.scene.zones:
+                    with self.lock:
+                        self._load_preset_locked("push_goal")
+
+            sim = self.engine.sim
+            sim.set_paused(True)
             # 采样目标与初始化状态
             if eff_task == "push":
                 lo_o = np.asarray(env_cfg.get("push_object_low", PUSH_OBJECT_LOW), dtype=np.float64)
@@ -1813,6 +1878,11 @@ class Laboratory:
                         )
                         self.engine.controller.apply_direct(q_target, grip_cmd)
                         sim.step_once(force=True)
+                        if eff_task == "push":
+                            self.task_tracker.update(
+                                sim.snapshot(),
+                                extra_obstacle_pairs=sim.last_step_obstacle_pairs(),
+                            )
                 else:
                     for _sub in range(action_repeat):
                         q_cur = np.asarray(sim.data.qpos[qpos_adr], dtype=np.float64)
@@ -1825,11 +1895,14 @@ class Laboratory:
                         )
                         self.engine.controller.apply_direct(q_target, grip_cmd)
                         sim.step_once(force=True)
+                        if eff_task == "push":
+                            self.task_tracker.update(
+                                sim.snapshot(),
+                                extra_obstacle_pairs=sim.last_step_obstacle_pairs(),
+                            )
 
                 steps_run += 1
                 snap = sim.snapshot()
-                if eff_task == "push":
-                    self.task_tracker.update(snap)
                 if action_repeat > 1 or i % 2 == 0:
                     frames.append({
                         "t": round(float(snap["sim_time"]) - t_sim0, 5),
@@ -1901,24 +1974,27 @@ class Laboratory:
     def model_load(self, model_id: int) -> dict[str, Any]:
         if not self._learning_available():
             raise LabError("PyTorch 不可用，无法加载模型", code="learning_unavailable")
-        rec = self.db.get_model(model_id)
-        if rec is None:
-            raise LabError(f"模型 {model_id} 不存在", code="not_found")
-        if rec.get("kind") == "rl":
-            raise LabError("该模型为 RL 强化学习策略，请在“AI 训练 → 强化学习”中评估或演示",
-                           code="wrong_model_kind")
-        from .learning.inference import PolicyRunner
-        runner = PolicyRunner(rec["path"])
-        self._loaded_policy = {"runner": runner, "model": rec}
-        self.stats["model_loads"] += 1
-        self.medals.award("first_model_load", note=rec["name"])
-        self.db.log("info", "model", f"已加载模型 {rec['name']}")
-        return {"model_id": model_id, "name": rec["name"], "path": rec["path"],
-                "val_loss": rec.get("val_loss"), "train_loss": rec.get("train_loss"),
-                "obs_dim": getattr(runner, "obs_dim", None), "act_dim": getattr(runner, "act_dim", None),
-                "obs_mode": getattr(runner, "obs_mode", "proprio"),
-                "action_mode": getattr(runner, "action_mode", "raw"),
-                "policy_hz": getattr(runner, "policy_hz", 10.0)}
+        with self.lock:
+            if self._inferring:
+                raise LabError("策略推理进行中，暂不可切换模型", code="conflict")
+            rec = self.db.get_model(model_id)
+            if rec is None:
+                raise LabError(f"模型 {model_id} 不存在", code="not_found")
+            if rec.get("kind") == "rl":
+                raise LabError("该模型为 RL 强化学习策略，请在“AI 训练 → 强化学习”中评估或演示",
+                               code="wrong_model_kind")
+            from .learning.inference import PolicyRunner
+            runner = PolicyRunner(rec["path"])
+            self._loaded_policy = {"runner": runner, "model": rec}
+            self.stats["model_loads"] += 1
+            self.medals.award("first_model_load", note=rec["name"])
+            self.db.log("info", "model", f"已加载模型 {rec['name']}")
+            return {"model_id": model_id, "name": rec["name"], "path": rec["path"],
+                    "val_loss": rec.get("val_loss"), "train_loss": rec.get("train_loss"),
+                    "obs_dim": getattr(runner, "obs_dim", None), "act_dim": getattr(runner, "act_dim", None),
+                    "obs_mode": getattr(runner, "obs_mode", "proprio"),
+                    "action_mode": getattr(runner, "action_mode", "raw"),
+                    "policy_hz": getattr(runner, "policy_hz", 10.0)}
 
     def _resolve_policy_goal_and_object(self, runner) -> tuple[list[float] | None, str | None]:
         binding = getattr(runner, "task_binding", {}) or {}
@@ -1954,9 +2030,10 @@ class Laboratory:
             controller.apply_direct(q_sub, grip_target)
             sim.step_once(force=True)
             sub_snap = sim.snapshot()
-            tracker.update(sub_snap)
+            extra_obs = sim.last_step_obstacle_pairs()
+            tracker.update(sub_snap, extra_obstacle_pairs=extra_obs)
             if sync_lab_tracker:
-                self.task_tracker.update(sub_snap)
+                self.task_tracker.update(sub_snap, extra_obstacle_pairs=extra_obs)
 
     def model_infer(self, steps: int = 200, hz: float | None = None,
                     model_id: int | None = None, record: bool = True,
@@ -1970,60 +2047,61 @@ class Laboratory:
         - 若当前任务在推理前已处于 ``satisfied=True``（如刚跑完多回合评测或上次推理成功）
           或物体已掉离桌面，自动按新随机种子重置到合法初始状态，避免 0 位移假成功。
         """
-        if model_id is not None:
-            self.model_load(model_id)
-        if self._loaded_policy is None:
-            raise LabError("尚未加载模型，请先加载或训练一个模型", code="no_model")
         if not self._learning_available():
             raise LabError("PyTorch 不可用", code="learning_unavailable")
         with self.lock:
             if self._inferring:
                 raise LabError("已有策略推理在进行中", code="conflict")
-
-        runner = self._loaded_policy["runner"]
-        binding = getattr(runner, "task_binding", {}) or {}
-        bound_preset = binding.get("scene_name")
-        auto_reset = False
-        need_reset = bool(reset_before is True)
-        need_preset_switch = False
-        if reset_before is not False:
-            if bound_preset and bound_preset in PRESETS and self.scene.name != bound_preset:
-                if reset_before is True:
-                    need_preset_switch = True
-                elif reset_before is None and getattr(runner, "obs_mode", "proprio") == "task_state":
-                    need_preset_switch = True
-                    need_reset = True
-            if not need_reset and reset_before is None and self.scene.task:
-                pre_snap = self.engine.sim.snapshot()
-                pre_tracker = EpisodeTracker()
-                pre_tracker.reset(pre_snap)
-                pre_eval = TaskEvaluator.evaluate(pre_snap, self.scene, pre_tracker)
-                any_dropped = any(float(o["pos"][2]) < 0.005 for o in pre_snap.get("objects", []))
-                if pre_eval.get("satisfied") or any_dropped:
-                    need_reset = True
-        if need_preset_switch and bound_preset:
-            self.load_preset(str(bound_preset))
-        if need_reset and self.scene.task:
-            eff_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7FFFFFFF)
-            self.reset_task(seed=eff_seed, randomize=True)
-            for _ in range(15):
-                self.engine.sim.step_once(force=True)
-            auto_reset = True
-
-        with self.lock:
-            if self._inferring:
-                raise LabError("已有策略推理在进行中", code="conflict")
+            if model_id is not None:
+                self.model_load(model_id)
+            if self._loaded_policy is None:
+                raise LabError("尚未加载模型，请先加载或训练一个模型", code="no_model")
+            runner = self._loaded_policy["runner"]
+            model_rec = self._loaded_policy["model"]
             self._inferring = True
-        was_paused = False
-        sim = self.engine.sim
+
+        was_paused = bool(self.engine.sim.paused)
         try:
-            eff_hz = float(hz) if hz is not None else float(getattr(runner, "policy_hz", 10.0) or 10.0)
-            goal_pos, target_obj = self._resolve_policy_goal_and_object(runner)
             controller = self.engine.controller
             if controller.is_moving():
                 controller.stop()
-            was_paused = bool(sim.paused)
+            self.engine.sim.set_paused(True)
+
+            binding = getattr(runner, "task_binding", {}) or {}
+            bound_preset = binding.get("scene_name")
+            auto_reset = False
+            need_reset = bool(reset_before is True)
+            need_preset_switch = False
+            if reset_before is not False:
+                if bound_preset and bound_preset in PRESETS and self.scene.name != bound_preset:
+                    if reset_before is True:
+                        need_preset_switch = True
+                    elif reset_before is None and getattr(runner, "obs_mode", "proprio") == "task_state":
+                        need_preset_switch = True
+                        need_reset = True
+                if not need_reset and reset_before is None and self.scene.task:
+                    pre_snap = self.engine.sim.snapshot()
+                    pre_tracker = EpisodeTracker()
+                    pre_tracker.reset(pre_snap)
+                    pre_eval = TaskEvaluator.evaluate(pre_snap, self.scene, pre_tracker)
+                    any_dropped = any(float(o["pos"][2]) < 0.005 for o in pre_snap.get("objects", []))
+                    if pre_eval.get("satisfied") or any_dropped:
+                        need_reset = True
+            if need_preset_switch and bound_preset:
+                with self.lock:
+                    self._load_preset_locked(str(bound_preset))
+            if need_reset and self.scene.task:
+                eff_seed = int(seed) if seed is not None else int(time.time_ns() & 0x7FFFFFFF)
+                with self.lock:
+                    self._reset_task_locked(seed=eff_seed, randomize=True)
+                for _ in range(15):
+                    self.engine.sim.step_once(force=True)
+                auto_reset = True
+
+            sim = self.engine.sim
             sim.set_paused(True)
+            eff_hz = float(hz) if hz is not None else float(getattr(runner, "policy_hz", 10.0) or 10.0)
+            goal_pos, target_obj = self._resolve_policy_goal_and_object(runner)
             t_sim0 = float(sim.data.time)
             snap0 = sim.snapshot()
             init_objects = {o["name"]: (o["id"], np.array(o["pos"])) for o in snap0["objects"]}
@@ -2127,8 +2205,8 @@ class Laboratory:
             replay = None
             if record and frames:
                 replay = self.replays.save(
-                    f"策略推理 {self._loaded_policy['model']['name']}", frames,
-                    {"model_id": self._loaded_policy["model"]["id"], "success": success,
+                    f"策略推理 {model_rec['name']}", frames,
+                    {"model_id": model_rec["id"], "success": success,
                      "eval_mode": eval_mode, "task_eval": last_task_eval,
                      "object_displacement": moved, "object_max_lift": lifted,
                      "steps": len(frames), "hz": eff_hz, "scene_changed": scene_changed},
@@ -2139,7 +2217,7 @@ class Laboratory:
                 {"displacement": moved, "max_lift": lifted, "on_table": on_table,
                  "task_eval": last_task_eval, "eval_mode": eval_mode,
                  "scene_changed": scene_changed,
-                 "model_id": self._loaded_policy["model"]["id"],
+                 "model_id": model_rec["id"],
                  "elapsed_s": time.time() - t0},
             )
             if scene_changed:
@@ -2148,12 +2226,12 @@ class Laboratory:
                     "task_eval": last_task_eval, "auto_reset": auto_reset,
                     "object_displacement": moved, "object_max_lift": lifted,
                     "on_table": on_table, "scene_changed": scene_changed, "replay": replay,
-                    "model": self._loaded_policy["model"]["name"],
+                    "model": model_rec["name"],
                     "sim_duration_s": float(sim.data.time) - t_sim0,
                     "elapsed_s": time.time() - t0}
         finally:
             try:
-                sim.set_paused(was_paused)
+                self.engine.sim.set_paused(was_paused)
             except Exception:
                 pass
             with self.lock:
@@ -2171,48 +2249,53 @@ class Laboratory:
         preset: str | None = None,
     ) -> dict[str, Any]:
         """在固定测试种子集上运行 N 回合真实 MuJoCo 闭环评估，严格以 TaskEvaluator 统计成功率。"""
-        if model_id is not None:
-            self.model_load(model_id)
-        if self._loaded_policy is None:
-            raise LabError("尚未加载模型，请先加载或传入 model_id", code="no_model")
-
-        runner = self._loaded_policy["runner"]
-        rec = self._loaded_policy["model"]
-        binding = getattr(runner, "task_binding", {}) or {}
-        target_preset = preset or binding.get("scene_name")
-        if target_preset and target_preset in PRESETS and self.scene.name != target_preset:
-            self.load_preset(str(target_preset))
-        if not self.scene.task:
-            raise LabError("当前场景未配置 TaskSpec 任务目标，无法执行任务级多回合评估", code="no_task")
-
-        n_ep = max(1, min(int(episodes), 50))
-        eff_hz = float(getattr(runner, "policy_hz", 10.0) or 10.0)
-        steps_per_action = max(1, int(round(self.engine.control_hz / max(eff_hz, 1.0))))
-        max_policy_steps = max(10, min(int(max_steps), 600))
-        sim = self.engine.sim
-        controller = self.engine.controller
-        if controller.is_moving():
-            controller.stop()
-
         with self.lock:
             if self._inferring:
                 raise LabError("已有策略推理在进行中", code="conflict")
+            if model_id is not None:
+                self.model_load(model_id)
+            if self._loaded_policy is None:
+                raise LabError("尚未加载模型，请先加载或传入 model_id", code="no_model")
+            runner = self._loaded_policy["runner"]
+            rec = self._loaded_policy["model"]
             self._inferring = True
-        was_paused = bool(sim.paused)
-        sim.set_paused(True)
+
+        was_paused = bool(self.engine.sim.paused)
         t0 = time.monotonic()
         per_episode: list[dict[str, Any]] = []
         successes = 0
         total_steps = 0
 
         try:
+            controller = self.engine.controller
+            if controller.is_moving():
+                controller.stop()
+            self.engine.sim.set_paused(True)
+
+            binding = getattr(runner, "task_binding", {}) or {}
+            target_preset = preset or binding.get("scene_name")
+            if target_preset and target_preset in PRESETS and self.scene.name != target_preset:
+                with self.lock:
+                    self._load_preset_locked(str(target_preset))
+            if not self.scene.task:
+                raise LabError("当前场景未配置 TaskSpec 任务目标，无法执行任务级多回合评估", code="no_task")
+
+            n_ep = max(1, min(int(episodes), 50))
+            eff_hz = float(getattr(runner, "policy_hz", 10.0) or 10.0)
+            steps_per_action = max(1, int(round(self.engine.control_hz / max(eff_hz, 1.0))))
+            max_policy_steps = max(10, min(int(max_steps), 600))
+            sim = self.engine.sim
+            sim.set_paused(True)
+            t0 = time.monotonic()
+
             for i in range(n_ep):
                 seed = int(eval_seed) + i
-                # 允许在推理锁内通过内部重置方法刷新初始种子
                 with self.lock:
-                    self._inferring = False
-                    self.reset_task(seed=seed, randomize=bool(randomize), object_jitter_xy=object_jitter_xy)
-                    self._inferring = True
+                    self._reset_task_locked(
+                        seed=seed,
+                        randomize=bool(randomize),
+                        object_jitter_xy=object_jitter_xy,
+                    )
                 for _ in range(15):
                     sim.step_once(force=True)
                 snap0 = sim.snapshot()
@@ -2259,7 +2342,7 @@ class Laboratory:
                 })
         finally:
             try:
-                sim.set_paused(was_paused)
+                self.engine.sim.set_paused(was_paused)
             except Exception:
                 pass
             with self.lock:

@@ -60,7 +60,7 @@ def _step_and_record(
     )
     sim.step_once(force=True)
     snap_after = sim.snapshot()
-    tracker.update(snap_after)
+    tracker.update(snap_after, extra_obstacle_pairs=sim.last_step_obstacle_pairs())
     return snap_after
 
 
@@ -358,7 +358,6 @@ def collect_demonstrations(
     n_ep = max(1, min(int(n_episodes), 100))
     jitter = float(object_jitter_xy) if object_jitter_xy is not None else float(spec["default_jitter_xy"])
 
-    lab.load_preset(spec["preset"])
     if lab.engine.controller.is_moving():
         lab.engine.controller.stop()
     was_paused = bool(lab.engine.sim.paused)
@@ -371,14 +370,30 @@ def collect_demonstrations(
     total_frames = 0
 
     try:
+        if hasattr(lab, "_load_preset_locked"):
+            with lab.lock:
+                lab._load_preset_locked(spec["preset"])
+        else:
+            lab.load_preset(spec["preset"])
+        lab.engine.sim.set_paused(True)
+
         for i in range(n_ep):
             seed = int(base_seed) + i
-            lab.reset_task(
-                seed=seed,
-                randomize=bool(randomize),
-                object_jitter_xy=jitter if randomize else 0.0,
-                zone_jitter_xy=zone_jitter_xy,
-            )
+            if hasattr(lab, "_reset_task_locked"):
+                with lab.lock:
+                    lab._reset_task_locked(
+                        seed=seed,
+                        randomize=bool(randomize),
+                        object_jitter_xy=jitter if randomize else 0.0,
+                        zone_jitter_xy=zone_jitter_xy,
+                    )
+            else:
+                lab.reset_task(
+                    seed=seed,
+                    randomize=bool(randomize),
+                    object_jitter_xy=jitter if randomize else 0.0,
+                    zone_jitter_xy=zone_jitter_xy,
+                )
             # 先静置 15 步让物体稳定落桌
             for _ in range(15):
                 lab.engine.sim.step_once(force=True)
