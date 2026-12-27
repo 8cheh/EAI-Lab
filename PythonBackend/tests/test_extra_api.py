@@ -546,11 +546,13 @@ def _training_stop_payload(env: SimpleNamespace, demo_id: int, epochs: int = 200
         "demo_ids": [demo_id],
         "config": {
             "epochs": epochs,
-            "batch_size": 32,
+            "batch_size": 16,
             "lr": 0.001,
             "val_ratio": 0.2,
             "hidden": [256, 256],
             "seed": 0,
+            "obs_mode": "proprio",
+            "action_mode": "raw",
             "model_dir": str(env.model_dir / "stopped"),
         },
     }
@@ -667,6 +669,7 @@ def test_replay_pagination(env: SimpleNamespace):
             "config": {
                 "epochs": 2, "batch_size": 32, "lr": 0.001, "val_ratio": 0.25,
                 "hidden": [64, 64], "seed": 0, "model_dir": str(env.model_dir / "replay"),
+                "obs_mode": "proprio", "action_mode": "raw",
             },
         })
         assert r.status_code == 200, r.text

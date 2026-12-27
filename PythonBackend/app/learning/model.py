@@ -24,6 +24,7 @@ from .dataset import Normalizer
 
 FORMAT_NAME = "eai_bc_policy"
 FORMAT_VERSION = 1
+SUPPORTED_FORMAT_VERSIONS = (1, 2)
 
 
 def _positive_int(value: Any, name: str) -> int:
@@ -77,23 +78,27 @@ def _to_builtin(value: Any) -> Any:
 
 
 class BCPolicy(nn.Module):
-    """行为克隆 MLP：obs_dim -> hidden... -> act_dim，ReLU，最后一层线性回归。"""
+    """行为克隆 MLP：obs_dim -> hidden... -> act_dim，ReLU（可选 LayerNorm），最后一层线性回归。"""
 
     def __init__(
         self,
         obs_dim: int = 13,
         act_dim: int = 7,
         hidden: Sequence[int] = (256, 256),
+        use_layernorm: bool = False,
     ) -> None:
         super().__init__()
         self.obs_dim = _positive_int(obs_dim, "obs_dim")
         self.act_dim = _positive_int(act_dim, "act_dim")
         self.hidden = _normalise_hidden(hidden)
+        self.use_layernorm = bool(use_layernorm)
 
         layers: list[nn.Module] = []
         prev = self.obs_dim
         for width in self.hidden:
             layers.append(nn.Linear(prev, width))
+            if self.use_layernorm:
+                layers.append(nn.LayerNorm(width))
             layers.append(nn.ReLU())
             prev = width
         layers.append(nn.Linear(prev, self.act_dim))  # 回归输出，无激活
@@ -108,6 +113,8 @@ def save_policy(
     model: BCPolicy,
     normalizer: Normalizer,
     meta: dict[str, Any] | None,
+    *,
+    action_normalizer: Normalizer | None = None,
 ) -> str:
     """保存策略、归一化参数与元数据，返回实际写入路径。
 
@@ -117,26 +124,41 @@ def save_policy(
         raise TypeError(f"model 必须是 BCPolicy，实际为 {type(model).__name__}")
     if not isinstance(normalizer, Normalizer):
         raise TypeError(f"normalizer 必须是 Normalizer，实际为 {type(normalizer).__name__}")
+    if action_normalizer is not None and not isinstance(action_normalizer, Normalizer):
+        raise TypeError(f"action_normalizer 必须是 Normalizer 或 None，实际为 {type(action_normalizer).__name__}")
     if meta is not None and not isinstance(meta, dict):
         raise TypeError(f"meta 必须是 dict 或 None，实际为 {type(meta).__name__}")
 
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    checkpoint = {
+    use_v2 = bool(getattr(model, "use_layernorm", False) or action_normalizer is not None)
+    meta_clean = dict(meta or {})
+    if use_v2 or meta_clean.get("obs_mode") == "task_state" or meta_clean.get("action_mode") in ("delta_q", "next_q"):
+        version = 2
+    else:
+        version = FORMAT_VERSION
+
+    checkpoint: dict[str, Any] = {
         "format": FORMAT_NAME,
-        "format_version": FORMAT_VERSION,
+        "format_version": version,
         "created_at": time.time(),
         "obs_dim": int(model.obs_dim),
         "act_dim": int(model.act_dim),
         "hidden": list(model.hidden),
+        "use_layernorm": bool(getattr(model, "use_layernorm", False)),
         "state_dict": {k: v.detach().to("cpu") for k, v in model.state_dict().items()},
         "normalizer": {
             "mean": torch.as_tensor(normalizer.mean, dtype=torch.float32),
             "std": torch.as_tensor(normalizer.std, dtype=torch.float32),
         },
-        "meta": _to_builtin(dict(meta or {})),
+        "meta": _to_builtin(meta_clean),
     }
+    if action_normalizer is not None:
+        checkpoint["action_normalizer"] = {
+            "mean": torch.as_tensor(action_normalizer.mean, dtype=torch.float32),
+            "std": torch.as_tensor(action_normalizer.std, dtype=torch.float32),
+        }
     try:
         torch.save(checkpoint, target)
     except OSError as exc:
@@ -179,16 +201,19 @@ def load_policy(path: str | Path) -> tuple[BCPolicy, Normalizer, dict[str, Any]]
     missing = [k for k in ("obs_dim", "act_dim", "hidden", "state_dict", "normalizer") if k not in checkpoint]
     if missing:
         raise ValueError(f"模型文件缺少字段 {missing}: {source}")
-    if checkpoint.get("format_version") != FORMAT_VERSION:
+    fmt_ver = checkpoint.get("format_version")
+    if fmt_ver not in SUPPORTED_FORMAT_VERSIONS:
         raise ValueError(
-            f"模型文件版本不受支持: {checkpoint.get('format_version')!r}（期望 {FORMAT_VERSION}）"
+            f"模型文件版本不受支持: {fmt_ver!r}（支持 {SUPPORTED_FORMAT_VERSIONS}）"
         )
 
+    use_layernorm = bool(checkpoint.get("use_layernorm", False))
     try:
         model = BCPolicy(
             obs_dim=checkpoint["obs_dim"],
             act_dim=checkpoint["act_dim"],
             hidden=checkpoint["hidden"],
+            use_layernorm=use_layernorm,
         )
     except (TypeError, ValueError) as exc:
         raise ValueError(f"模型文件中的网络结构信息非法: {exc}") from exc
@@ -219,11 +244,35 @@ def load_policy(path: str | Path) -> tuple[BCPolicy, Normalizer, dict[str, Any]]
     if not isinstance(meta_raw, dict):
         raise ValueError(f"模型文件中的 meta 必须是字典: {source}")
     meta = dict(meta_raw)
-    # 把结构信息也并入 meta，方便调用方直接读取
     meta.setdefault("obs_dim", int(model.obs_dim))
     meta.setdefault("act_dim", int(model.act_dim))
     meta.setdefault("hidden", list(model.hidden))
+    meta.setdefault("format_version", int(fmt_ver))
+    meta.setdefault("use_layernorm", use_layernorm)
+    meta.setdefault("obs_mode", "task_state" if model.obs_dim in (32, 38) else "proprio")
+    meta.setdefault("action_mode", "raw")
+    meta.setdefault("policy_hz", 10.0)
+
+    act_norm_raw = checkpoint.get("action_normalizer")
+    if isinstance(act_norm_raw, dict) and "mean" in act_norm_raw and "std" in act_norm_raw:
+        amean = act_norm_raw["mean"]
+        astd = act_norm_raw["std"]
+        amean_np = amean.detach().cpu().numpy() if isinstance(amean, torch.Tensor) else np.asarray(amean)
+        astd_np = astd.detach().cpu().numpy() if isinstance(astd, torch.Tensor) else np.asarray(astd)
+        act_norm = Normalizer(amean_np, astd_np)
+        if act_norm.dim != model.act_dim:
+            raise ValueError(
+                f"动作归一化维度 {act_norm.dim} 与动作维度 {model.act_dim} 不一致: {source}"
+            )
+        meta["action_normalizer"] = act_norm.to_dict()
     return model, normalizer, meta
 
 
-__all__ = ["BCPolicy", "save_policy", "load_policy", "FORMAT_NAME", "FORMAT_VERSION"]
+__all__ = [
+    "BCPolicy",
+    "save_policy",
+    "load_policy",
+    "FORMAT_NAME",
+    "FORMAT_VERSION",
+    "SUPPORTED_FORMAT_VERSIONS",
+]

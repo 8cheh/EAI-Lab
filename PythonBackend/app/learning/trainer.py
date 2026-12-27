@@ -26,13 +26,20 @@ import numpy as np
 import torch
 from torch import nn
 
-from .dataset import Normalizer, build_arrays, load_episodes, split_train_val
+from .dataset import (
+    VALID_ACTION_MODES,
+    VALID_OBS_MODES,
+    Normalizer,
+    build_arrays,
+    load_episodes,
+    split_train_val_with_info,
+)
 from .model import BCPolicy, save_policy
 from ..config import SETTINGS
 
 logger = logging.getLogger(__name__)
 
-#: 训练配置默认值（与接口契约一致；额外键是可选项，不影响默认行为）
+#: 训练配置默认值（保持与旧版底层测试 100% 兼容）
 DEFAULT_CONFIG: dict[str, Any] = {
     "epochs": 30,
     "batch_size": 64,
@@ -41,10 +48,41 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "hidden": (256, 256),
     "seed": 0,
     "weight_decay": 0.0,
-    # 可选扩展（默认关闭/默认路径）
+    # 可选扩展（默认关闭/保持旧契约）
     "model_dir": None,                 # None -> <项目根>/Data/models
-    "include_velocity": False,         # True 时观测维度 19（q + tcp + gripper + qd）
+    "include_velocity": False,         # True 时追加 qd(6)
     "early_stopping_patience": None,   # 整数则开启早停；默认 None 关闭
+    "obs_mode": "proprio",             # "proprio" | "task_state"
+    "action_mode": "raw",              # "raw" | "delta_q" | "next_q"
+    "policy_hz": 10.0,                 # 目标推理频率（用于 delta_q/next_q 前瞻对齐）
+    "stride": 1,                       # 抽稀步长
+    "filter_idle": False,              # 是否过滤准静止冗余帧
+    "normalize_actions": False,        # 是否对 7 维动作独立 z-score 归一化
+    "use_layernorm": False,            # 是否在隐藏层启用 LayerNorm
+    "obs_noise_std": 0.0,              # 训练期观测噪声（归一化空间），抗闭环协变量偏移
+    "lr_cosine": False,                # 是否使用余弦学习率衰减
+    "save_best_val": False,            # 是否保存验证集最优权重
+}
+
+#: 面向真实闭环完成任务的 BC v2 推荐配方（由 Laboratory.training_start 默认采用）
+RECOMMENDED_BC_CONFIG: dict[str, Any] = {
+    "epochs": 80,
+    "batch_size": 64,
+    "lr": 1e-3,
+    "val_ratio": 0.2,
+    "hidden": (256, 256, 128),
+    "seed": 0,
+    "weight_decay": 1e-4,
+    "obs_mode": "task_state",
+    "action_mode": "delta_q",
+    "policy_hz": 10.0,
+    "stride": 2,
+    "filter_idle": True,
+    "normalize_actions": True,
+    "use_layernorm": True,
+    "obs_noise_std": 0.015,
+    "lr_cosine": True,
+    "save_best_val": True,
 }
 
 VALID_STATES = ("idle", "running", "done", "stopped", "failed")
@@ -118,6 +156,34 @@ def _validate_config(config: dict[str, Any] | None) -> dict[str, Any]:
         if isinstance(patience, bool) or not isinstance(patience, int) or patience <= 0:
             raise ValueError(f"early_stopping_patience 必须是正整数或 None，实际为 {patience!r}")
         cfg["early_stopping_patience"] = int(patience)
+
+    obs_mode = str(cfg.get("obs_mode", "proprio"))
+    if obs_mode not in VALID_OBS_MODES:
+        raise ValueError(f"obs_mode 必须是 {VALID_OBS_MODES} 之一，实际为 {obs_mode!r}")
+    cfg["obs_mode"] = obs_mode
+
+    action_mode = str(cfg.get("action_mode", "raw"))
+    if action_mode not in VALID_ACTION_MODES:
+        raise ValueError(f"action_mode 必须是 {VALID_ACTION_MODES} 之一，实际为 {action_mode!r}")
+    cfg["action_mode"] = action_mode
+
+    policy_hz = cfg.get("policy_hz", 10.0)
+    if isinstance(policy_hz, bool) or not isinstance(policy_hz, (int, float)) or not math.isfinite(float(policy_hz)) or float(policy_hz) <= 0:
+        raise ValueError(f"policy_hz 必须是正的有限数值，实际为 {policy_hz!r}")
+    cfg["policy_hz"] = float(policy_hz)
+
+    stride = cfg.get("stride", 1)
+    if isinstance(stride, bool) or not isinstance(stride, int) or stride <= 0:
+        raise ValueError(f"stride 必须是正整数，实际为 {stride!r}")
+    cfg["stride"] = int(stride)
+
+    obs_noise_std = cfg.get("obs_noise_std", 0.0)
+    if isinstance(obs_noise_std, bool) or not isinstance(obs_noise_std, (int, float)) or not math.isfinite(float(obs_noise_std)) or float(obs_noise_std) < 0:
+        raise ValueError(f"obs_noise_std 必须是非负有限数值，实际为 {obs_noise_std!r}")
+    cfg["obs_noise_std"] = float(obs_noise_std)
+
+    for bkey in ("filter_idle", "normalize_actions", "use_layernorm", "lr_cosine", "save_best_val"):
+        cfg[bkey] = bool(cfg.get(bkey, False))
 
     return cfg
 
@@ -326,10 +392,19 @@ class BCTrainer:
             raise ValueError("示教文件中没有可用帧，无法训练（所有帧均缺失或格式非法）")
 
         self._set_running_message("正在构造观测/动作数组")
-        X, Y, data_meta = build_arrays(frames, include_velocity=bool(cfg["include_velocity"]))
+        X, Y, data_meta = build_arrays(
+            frames,
+            include_velocity=bool(cfg["include_velocity"]),
+            obs_mode=str(cfg["obs_mode"]),
+            action_mode=str(cfg["action_mode"]),
+            policy_hz=float(cfg["policy_hz"]),
+            stride=int(cfg["stride"]),
+            filter_idle=bool(cfg["filter_idle"]),
+            episodes_meta=episodes_meta,
+        )
 
         self._set_running_message("正在按 episode 切分训练/验证集")
-        X_train, Y_train, X_val, Y_val = split_train_val(
+        X_train, Y_train, X_val, Y_val, split_info = split_train_val_with_info(
             X,
             Y,
             val_ratio=float(cfg["val_ratio"]),
@@ -340,20 +415,38 @@ class BCTrainer:
         n_val = int(X_val.shape[0])
 
         normalizer = Normalizer.fit(X_train)  # 只用训练集统计量，避免泄漏
+        action_normalizer = (
+            Normalizer.fit(Y_train, min_std=1e-3)
+            if bool(cfg["normalize_actions"])
+            else None
+        )
         X_train_t = torch.from_numpy(normalizer.transform(X_train)).to(dtype=torch.float32)
-        Y_train_t = torch.from_numpy(np.ascontiguousarray(Y_train, dtype=np.float32))
+        Y_train_arr = action_normalizer.transform(Y_train) if action_normalizer is not None else Y_train
+        Y_train_t = torch.from_numpy(np.ascontiguousarray(Y_train_arr, dtype=np.float32))
         X_val_t = torch.from_numpy(normalizer.transform(X_val)).to(dtype=torch.float32)
-        Y_val_t = torch.from_numpy(np.ascontiguousarray(Y_val, dtype=np.float32))
+        Y_val_arr = action_normalizer.transform(Y_val) if action_normalizer is not None else Y_val
+        Y_val_t = torch.from_numpy(np.ascontiguousarray(Y_val_arr, dtype=np.float32))
 
-        model = BCPolicy(
-            obs_dim=int(X_train.shape[1]),
-            act_dim=int(Y_train.shape[1]),
-            hidden=cfg["hidden"],
-        ).to(self._device)
+        policy_kwargs: dict[str, Any] = {
+            "obs_dim": int(X_train.shape[1]),
+            "act_dim": int(Y_train.shape[1]),
+            "hidden": cfg["hidden"],
+        }
+        if bool(cfg["use_layernorm"]):
+            policy_kwargs["use_layernorm"] = True
+        model = BCPolicy(**policy_kwargs).to(self._device)
         optimizer = torch.optim.Adam(
             model.parameters(),
             lr=float(cfg["lr"]),
             weight_decay=float(cfg["weight_decay"]),
+        )
+        epochs = int(cfg["epochs"])
+        scheduler = (
+            torch.optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(1, epochs), eta_min=float(cfg["lr"]) * 0.05
+            )
+            if bool(cfg["lr_cosine"])
+            else None
         )
         loss_fn = nn.MSELoss()
         generator = torch.Generator(device="cpu")
@@ -365,9 +458,11 @@ class BCTrainer:
             self._initial_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
 
         batch_size = int(cfg["batch_size"])
-        epochs = int(cfg["epochs"])
         patience = cfg["early_stopping_patience"]
+        obs_noise_std = float(cfg["obs_noise_std"])
+        save_best_val = bool(cfg["save_best_val"])
         best_val = float("inf")
+        best_state: dict[str, torch.Tensor] | None = None
         patience_counter = 0
         early_stopped = False
         user_stopped = False
@@ -390,6 +485,8 @@ class BCTrainer:
                     break
                 idx = permutation[start:start + batch_size]
                 xb = X_train_t[idx]
+                if obs_noise_std > 0.0:
+                    xb = xb + torch.randn(xb.shape, generator=generator, dtype=xb.dtype) * obs_noise_std
                 yb = Y_train_t[idx]
                 optimizer.zero_grad(set_to_none=True)
                 prediction = model(xb)
@@ -415,12 +512,23 @@ class BCTrainer:
             if epoch_interrupted:
                 break
 
+            if scheduler is not None:
+                scheduler.step()
+
             train_loss = train_sum / max(1, train_count)
             val_loss = self._evaluate(model, loss_fn, X_val_t, Y_val_t)
             if not math.isfinite(train_loss) or not math.isfinite(val_loss):
                 raise FloatingPointError(
                     f"第 {epoch} 轮损失不是有限数（train={train_loss}, val={val_loss}），训练已中止"
                 )
+
+            if val_loss < best_val - 1e-9:
+                best_val = val_loss
+                patience_counter = 0
+                if save_best_val:
+                    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            else:
+                patience_counter += 1
 
             with self._lock:
                 self._epoch = epoch
@@ -435,21 +543,17 @@ class BCTrainer:
 
             self._emit_progress()
 
-            if patience is not None:
-                if val_loss < best_val - 1e-9:
-                    best_val = val_loss
-                    patience_counter = 0
-                else:
-                    patience_counter += 1
-                    if patience_counter >= int(patience):
-                        early_stopped = True
-                        logger.info("早停：验证损失连续 %s 轮未改善", patience)
-                        break
+            if patience is not None and patience_counter >= int(patience):
+                early_stopped = True
+                logger.info("早停：验证损失连续 %s 轮未改善", patience)
+                break
 
         # ------------------------------------------------------------ 收尾
         completed_epochs = int(self._epoch)
         saved_path: str | None = None
         if completed_epochs > 0:
+            if save_best_val and best_state is not None:
+                model.load_state_dict(best_state)
             self._set_running_message("正在保存模型")
             target = self._next_model_path()
             meta = {
@@ -462,10 +566,17 @@ class BCTrainer:
                 "demo_paths": [str(p) for p in self.demo_paths],
                 "n_episodes": len(episodes_meta),
                 "n_frames_total": int(X.shape[0]),
+                "n_frames_raw": int(data_meta.get("n_raw_frames", X.shape[0])),
                 "n_train": n_train,
                 "n_val": n_val,
                 "obs_dim": int(X.shape[1]),
                 "act_dim": int(Y.shape[1]),
+                "obs_mode": str(data_meta.get("obs_mode", cfg["obs_mode"])),
+                "action_mode": str(data_meta.get("action_mode", cfg["action_mode"])),
+                "policy_hz": float(data_meta.get("policy_hz", cfg["policy_hz"])),
+                "lookahead_steps": int(data_meta.get("lookahead_steps", 0)),
+                "task_binding": dict(data_meta.get("task_binding") or {}),
+                "split_info": dict(split_info),
                 "feature_names": list(data_meta["feature_names"]),
                 "include_velocity": bool(cfg["include_velocity"]),
                 "config": dict(cfg),
@@ -473,9 +584,10 @@ class BCTrainer:
                 "epochs_configured": epochs,
                 "train_loss": float(self._train_loss) if self._train_loss is not None else None,
                 "val_loss": float(self._val_loss) if self._val_loss is not None else None,
+                "best_val_loss": float(best_val) if math.isfinite(best_val) else None,
                 "curve": [dict(item) for item in self._curve],
             }
-            saved_path = save_policy(target, model, normalizer, meta)
+            saved_path = save_policy(target, model, normalizer, meta, action_normalizer=action_normalizer)
 
         with self._lock:
             self._model_path = saved_path
@@ -485,6 +597,7 @@ class BCTrainer:
                 "model_path": saved_path,
                 "train_loss": float(self._train_loss) if self._train_loss is not None else None,
                 "val_loss": float(self._val_loss) if self._val_loss is not None else None,
+                "best_val_loss": float(best_val) if math.isfinite(best_val) else None,
                 "epochs": completed_epochs,
                 "curve": [dict(item) for item in self._curve],
                 "n_train": n_train,
@@ -496,6 +609,10 @@ class BCTrainer:
                 "n_episodes": len(episodes_meta),
                 "obs_dim": int(X.shape[1]),
                 "act_dim": int(Y.shape[1]),
+                "obs_mode": str(data_meta.get("obs_mode", cfg["obs_mode"])),
+                "action_mode": str(data_meta.get("action_mode", cfg["action_mode"])),
+                "policy_hz": float(data_meta.get("policy_hz", cfg["policy_hz"])),
+                "split_info": dict(split_info),
                 "elapsed_s": round(float(elapsed), 3),
                 "callback_errors": list(self._callback_errors),
             }
@@ -596,4 +713,4 @@ class BCTrainer:
         return candidate
 
 
-__all__ = ["BCTrainer", "DEFAULT_CONFIG", "VALID_STATES"]
+__all__ = ["BCTrainer", "DEFAULT_CONFIG", "RECOMMENDED_BC_CONFIG", "VALID_STATES"]

@@ -99,6 +99,9 @@ class Simulator(PhysicsBackend):
         self._cam_ids: dict[str, int] = {}
         self._geom_names: list[str] = []
         self._body_names: list[str] = []
+        self._obstacle_geom_ids: frozenset[int] = frozenset()
+        self._robot_geom_ids: frozenset[int] = frozenset()
+        self._last_step_obstacle_pairs: list[dict[str, Any]] = []
 
         self.paused = False
         self.step_count = 0
@@ -184,31 +187,59 @@ class Simulator(PhysicsBackend):
             mujoco.mj_id2name(self.model, mujoco.mjtObj.mjOBJ_BODY, i) or f"body{i}"
             for i in range(self.model.nbody)
         ]
+        self._obstacle_geom_ids = frozenset(
+            gid for gid, role in self.binding.geom_roles.items() if role == "obstacle"
+        )
+        self._robot_geom_ids = frozenset(
+            gid for gid, role in self.binding.geom_roles.items()
+            if role in ("robot_arm", "robot_base", "robot_gripper")
+        )
+        self._last_step_obstacle_pairs = []
 
         # 初始化：把物体摆到场景定义位姿，机械臂回 home
         self._apply_scene_poses()
 
     def _apply_scene_poses(self) -> None:
         self.data.qpos[:] = 0.0
+        task_init = (
+            self.scene.task.get("init")
+            if isinstance(self.scene.task, dict) and isinstance(self.scene.task.get("init"), dict)
+            else None
+        )
+        custom_home = task_init.get("robot_home_q") if task_init is not None else None
+        if isinstance(custom_home, (list, tuple)) and len(custom_home) == self.binding.dof:
+            raw_home = np.asarray(custom_home, dtype=np.float64)
+        else:
+            raw_home = self.profile.default_home_qpos()
         home_q = np.clip(
-            self.profile.default_home_qpos(),
+            raw_home,
             self.binding.arm_lower,
             self.binding.arm_upper,
         )
         for qadr, val in zip(self.binding.arm_qpos_adr, home_q):
             self.data.qpos[qadr] = float(val)
-        grip_home = self.profile.gripper.home_joint_pos()
-        for qadr in self.binding.gripper_qpos_adr:
-            self.data.qpos[qadr] = float(grip_home)
+
+        custom_grip = task_init.get("gripper_open_m") if task_init is not None else None
+        if custom_grip is not None and self.profile.gripper.mode == "parallel_two_finger":
+            grip_vals = self.profile.gripper.opening_to_ctrl(float(custom_grip))
+            for qadr, gval in zip(self.binding.gripper_qpos_adr, grip_vals):
+                self.data.qpos[qadr] = float(gval)
+        else:
+            grip_home = self.profile.gripper.home_joint_pos()
+            for qadr in self.binding.gripper_qpos_adr:
+                self.data.qpos[qadr] = float(grip_home)
+
         for obj in self.scene.objects:
             adr = self._object_free_adr[obj.object_id]
             self.data.qpos[adr:adr + 3] = np.array(obj.pos, dtype=np.float64)
-            self.data.qpos[adr + 3:adr + 7] = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+            self.data.qpos[adr + 3:adr + 7] = quat_normalize(obj.quat)
         self.data.qvel[:] = 0.0
         self.data.qacc_warmstart[:] = 0.0
         mujoco.mj_forward(self.model, self.data)
         self.data.time = 0.0
         self._sync_ctrl_to_qpos()
+        if custom_grip is not None:
+            self.set_gripper_opening(float(custom_grip))
 
     def _sync_ctrl_to_qpos(self) -> None:
         for qadr, aid in zip(self.binding.arm_qpos_adr, self.binding.arm_actuator_ids):
@@ -258,6 +289,7 @@ class Simulator(PhysicsBackend):
             for obj in self.scene.objects:
                 if obj.object_id == object_id:
                     obj.pos = (float(p[0]), float(p[1]), float(p[2]))
+                    obj.quat = (float(q[0]), float(q[1]), float(q[2]), float(q[3]))
                     break
             mujoco.mj_forward(self.model, self.data)
             return True
@@ -348,20 +380,66 @@ class Simulator(PhysicsBackend):
                 dtype=np.float64,
             )
 
+    def _collect_obstacle_contacts_locked(
+        self,
+        acc: dict[tuple[str, str], float],
+        force_buf: np.ndarray,
+    ) -> None:
+        """在已持锁状态下扫描当前物理子步中的机械臂-障碍物接触并保留每对最大接触力。"""
+        robot_gids = self._robot_geom_ids
+        obs_gids = self._obstacle_geom_ids
+        names = self._geom_names
+        n_names = len(names)
+        for i in range(self.data.ncon):
+            c = self.data.contact[i]
+            gid1 = int(c.geom1)
+            gid2 = int(c.geom2)
+            if not (
+                (gid1 in robot_gids and gid2 in obs_gids)
+                or (gid2 in robot_gids and gid1 in obs_gids)
+            ):
+                continue
+            g1 = names[gid1] if 0 <= gid1 < n_names else ""
+            g2 = names[gid2] if 0 <= gid2 < n_names else ""
+            if not g1 or not g2:
+                continue
+            mujoco.mj_contactForce(self.model, self.data, i, force_buf)
+            f_mag = float(np.linalg.norm(force_buf[:3]))
+            key = (g1, g2)
+            prev = acc.get(key)
+            if prev is None or f_mag > prev:
+                acc[key] = f_mag
+
+    def last_step_obstacle_pairs(self) -> list[dict[str, Any]]:
+        """返回最近一次 step_once 全部物理子步内观测到的机械臂-障碍物碰撞对列表。"""
+        with self.lock:
+            return [dict(p) for p in self._last_step_obstacle_pairs]
+
     # ------------------------------------------------------------ 推进与重置
     def step_once(self, force: bool = False) -> None:
         """推进一个控制周期（若干物理步）。force=True 时即使暂停也推进（单步调试）。"""
         with self.lock:
             if self.paused and not force:
                 return
+            check_obs = bool(self._obstacle_geom_ids)
+            step_obs: dict[tuple[str, str], float] = {}
+            force_buf = np.zeros(6, dtype=np.float64) if check_obs else None
             for _ in range(self.decimation):
                 mujoco.mj_step(self.model, self.data)
+                if check_obs and self.data.ncon > 0:
+                    assert force_buf is not None
+                    self._collect_obstacle_contacts_locked(step_obs, force_buf)
             self.step_count += 1
+            self._last_step_obstacle_pairs = [
+                {"a": a, "b": b, "force": f, "kind": "机械臂-障碍物"}
+                for (a, b), f in step_obs.items()
+            ]
 
     def reset(self, keep_objects: bool = True) -> None:
         with self.lock:
             self._apply_scene_poses()
             self.step_count = 0
+            self._last_step_obstacle_pairs = []
             if not keep_objects:
                 mujoco.mj_forward(self.model, self.data)
 
@@ -486,12 +564,16 @@ class Simulator(PhysicsBackend):
             obj2 = r2 == "object"
             table1 = r1 == "table"
             table2 = r2 == "table"
+            obs1 = r1 == "obstacle"
+            obs2 = r2 == "obstacle"
 
             if (grip1 and obj2) or (grip2 and obj1):
                 continue  # 正常夹持接触不计为异常碰撞
 
             if (arm1 and obj2) or (arm2 and obj1):
                 pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-物体"})
+            elif ((arm1 or grip1) and obs2) or ((arm2 or grip2) and obs1):
+                pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-障碍物"})
             elif ((arm1 or grip1) and table2) or ((arm2 or grip2) and table1):
                 pairs.append({"a": g1, "b": g2, "force": f_mag, "kind": "机械臂-实验台"})
             elif arm1 and arm2:

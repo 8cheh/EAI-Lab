@@ -232,14 +232,32 @@ class Kinematics:
             return self._jacp[:, self._dof_cols].copy(), self._jacr[:, self._dof_cols].copy()
 
     # ------------------------------------------------------------ 碰撞检查
+    def sync_free_qpos(self, qpos: Sequence[float] | np.ndarray) -> None:
+        """同步仿真器当前的完整 qpos（含物体自由关节与夹爪位置）到私有碰撞计算副本。"""
+        arr = np.asarray(qpos, dtype=np.float64)
+        with self._lock:
+            if arr.size == self.model.nq:
+                self.data.qpos[:] = arr
+
     def is_state_colliding(
         self,
         q: Sequence[float] | np.ndarray,
         *,
         penetration_tol: float = -1e-4,
+        include_obstacles: bool = True,
+        include_table: bool = True,
+        include_objects: bool = False,
+        ignore_object_ids: Sequence[str] = (),
     ) -> bool:
-        """在私有 MjData 上评估关节配置 q 是否发生机械臂-环境或自碰撞（零干扰主仿真）。"""
+        """在私有 MjData 上评估关节配置 q 是否发生机械臂-环境/障碍物/自碰撞（零干扰主仿真）。"""
         q_arr = np.asarray(q, dtype=np.float64).reshape(self.dof)
+        ignore_set = set(ignore_object_ids)
+        env_roles_list: list[str] = []
+        if include_table:
+            env_roles_list.extend(("table", "floor"))
+        if include_obstacles:
+            env_roles_list.append("obstacle")
+        env_roles = tuple(env_roles_list)
         with self._lock:
             for i, qadr in enumerate(self._qpos_idx):
                 self.data.qpos[qadr] = float(q_arr[i])
@@ -250,22 +268,31 @@ class Kinematics:
                 return False
 
             roles = self.binding.geom_roles if self.binding is not None else None
+            geom_obj = self.binding.geom_object_id if self.binding is not None else {}
             for i in range(self.data.ncon):
                 c = self.data.contact[i]
                 if float(c.dist) > penetration_tol:
                     continue
                 if roles is None:
                     return True
-                r1 = roles.get(int(c.geom1), "decor")
-                r2 = roles.get(int(c.geom2), "decor")
+                gid1, gid2 = int(c.geom1), int(c.geom2)
+                r1 = roles.get(gid1, "decor")
+                r2 = roles.get(gid2, "decor")
                 arm1 = r1 in ("robot_arm", "robot_base")
                 arm2 = r2 in ("robot_arm", "robot_base")
                 grip1 = r1 == "robot_gripper"
                 grip2 = r2 == "robot_gripper"
-                env1 = r1 in ("table", "floor")
-                env2 = r2 in ("table", "floor")
+                env1 = r1 in env_roles
+                env2 = r2 in env_roles
                 if (arm1 and arm2) or ((arm1 or grip1) and env2) or ((arm2 or grip2) and env1):
                     return True
+                if include_objects:
+                    if (arm1 or grip1) and r2 == "object":
+                        if geom_obj.get(gid2, "") not in ignore_set:
+                            return True
+                    if (arm2 or grip2) and r1 == "object":
+                        if geom_obj.get(gid1, "") not in ignore_set:
+                            return True
             return False
 
     # ------------------------------------------------------------------ IK

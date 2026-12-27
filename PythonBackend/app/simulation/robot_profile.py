@@ -20,6 +20,7 @@ SemanticRole = Literal[
     "robot_gripper",
     "table",
     "floor",
+    "obstacle",
     "object",
     "zone",
     "decor",
@@ -462,6 +463,9 @@ class RobotBinding:
             elif bname.startswith("zone_"):
                 for d in descendants(bid):
                     body_roles[d] = "zone"
+            elif bname.startswith("fixture_"):
+                for d in descendants(bid):
+                    body_roles[d] = "obstacle"
             elif bname.startswith("leg_"):
                 for d in descendants(bid):
                     body_roles[d] = "decor"

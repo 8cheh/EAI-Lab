@@ -27,6 +27,7 @@ class ReplayStore:
         if not frames:
             raise ValueError("回放数据为空：没有可保存的帧")
         with self._lock:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
             path = self.base_dir / f"replay_{stamp}_{len(frames)}f.jsonl.gz"
             idx = 0

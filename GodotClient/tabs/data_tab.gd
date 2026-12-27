@@ -498,28 +498,60 @@ func _run_benchmark() -> void:
 		task, "成功" if success else "失败",
 		ApiUtil.fmt_duration(float(res.get("duration_s", 0.0)))]
 	bench_note.add_theme_color_override("font_color", UiKit.ACCENT_GREEN if success else UiKit.WARN)
-	bench_result.add_child(UiKit.label("任务：%s（%s）· 误差：%s" % [
+	var summary_lbl := UiKit.label("任务：%s（%s）· 误差：%s" % [
 		str(res.get("name", task)), task,
 		"—" if res.get("error_m", null) == null else ApiUtil.fmt_mm(float(res.get("error_m")), 1)],
-		12, UiKit.TEXT))
+		12, UiKit.TEXT)
+	summary_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	summary_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	bench_result.add_child(summary_lbl)
 	var metrics: Dictionary = {}
 	if typeof(res.get("metrics", null)) == TYPE_DICTIONARY:
 		metrics = res.get("metrics", {})
 	if not metrics.is_empty():
 		for key in metrics.keys():
-			bench_result.add_child(UiKit.label("metrics.%s = %s" % [str(key),
-				ApiUtil.fmt_num(metrics[key], 4)], 11, UiKit.TEXT_DIM))
+			var ml := UiKit.label("metrics.%s = %s" % [str(key),
+				_format_metric_value(str(key), metrics[key])], 11, UiKit.TEXT_DIM)
+			ml.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			ml.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+			bench_result.add_child(ml)
 	var stats: Dictionary = {}
 	if typeof(res.get("stats", null)) == TYPE_DICTIONARY:
 		stats = res.get("stats", {})
 	if not stats.is_empty():
 		var attempts := int(stats.get("attempts", 0))
 		var rate := 0.0 if attempts == 0 else float(stats.get("success_rate", 0.0)) * 100.0
-		bench_result.add_child(UiKit.label("该任务累计：%d 次尝试 · %d 次成功 · 成功率 %s%% · 平均耗时 %s" % [
+		var st_lbl := UiKit.label("该任务累计：%d 次尝试 · %d 次成功 · 成功率 %s%% · 平均耗时 %s" % [
 			attempts, int(stats.get("successes", 0)), ApiUtil.fmt_num(rate, 1),
-			ApiUtil.fmt_duration(float(stats.get("avg_duration_s", 0.0)))], 12, UiKit.TEXT_DIM))
+			ApiUtil.fmt_duration(float(stats.get("avg_duration_s", 0.0)))], 12, UiKit.TEXT_DIM)
+		st_lbl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		st_lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		bench_result.add_child(st_lbl)
 	await _load_benchmarks()
 	await _load_runs()
+
+
+func _format_metric_value(key: String, val) -> String:
+	if key == "task_eval" and typeof(val) == TYPE_DICTIONARY:
+		var ev: Dictionary = val
+		var ok_txt := "通过" if bool(ev.get("satisfied", false)) else "未通过"
+		var prog := int(round(float(ev.get("progress", 0.0)) * 100.0))
+		var details := PackedStringArray()
+		var preds = ev.get("predicates", [])
+		if typeof(preds) == TYPE_ARRAY:
+			for p in preds:
+				if typeof(p) == TYPE_DICTIONARY:
+					var pd: Dictionary = p
+					var d := str(pd.get("detail", "")).strip_edges()
+					if d != "":
+						details.append(("%s %s" % ["✓" if bool(pd.get("passed", false)) else "✗", d]))
+		if details.is_empty():
+			return "%s（进度 %d%%）" % [ok_txt, prog]
+		return "%s（进度 %d%%）：%s" % [ok_txt, prog, "；".join(details)]
+	if typeof(val) == TYPE_DICTIONARY or typeof(val) == TYPE_ARRAY:
+		var s := JSON.stringify(val)
+		return s.substr(0, 180) + "…" if s.length() > 180 else s
+	return ApiUtil.fmt_num(val, 4)
 
 
 func _on_connection(connected: bool) -> void:

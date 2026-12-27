@@ -428,7 +428,8 @@ func _fill_meta() -> void:
 		var disp: Dictionary = file_meta.get("object_displacement")
 		var dparts := PackedStringArray()
 		for oid in disp.keys():
-			dparts.append("%s: %s" % [str(oid), ApiUtil.fmt_mm(float(disp[oid]), 1)])
+			var dv = disp[oid]
+			dparts.append("%s: %s" % [str(oid), "—" if dv == null else ApiUtil.fmt_mm(float(dv), 1)])
 		meta_box.add_child(UiKit.label("物体位移：" + "　".join(dparts), 12, UiKit.TEXT_DIM))
 	if _meta.has("file_path"):
 		var file_label := UiKit.label("文件：%s" % str(_meta.get("file_path")), 11, UiKit.TEXT_DIM)
